@@ -4,6 +4,11 @@
 .vscode/
 .ipynb_checkpoints/
 
+# Claude Code: local settings, agent worktrees and instruction files stay out of git
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+
 # Local build files
 # Dockerfile is a local symlink to the current Dockerfile.vX (see README.md)
 Dockerfile
