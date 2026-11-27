@@ -9,6 +9,7 @@ import numpy as np # For diverse array calculations
 import tarfile # To check if file is a TAR archive
 from pathlib import Path # Needed for file extension manipulation
 import shutil # For moving files and removing directories
+from text_input_checks import delimiter_hint, html_page_message  # sibling module in /srv
 
 _OUTPUT_DIR = None
 
@@ -766,6 +767,9 @@ def preparse(args):
                 if first_line.startswith("%%MatrixMarket matrix"):
                     MexHandler.preparse(args, [file_path])
                 else:
+                    html_message = html_page_message(file_path)
+                    if html_message:
+                        ErrorJSON(html_message)
                     TextHandler.preparse(args, file_path)
             else: # Not detected
                 ErrorJSON(f"File format not detected.")
@@ -1547,11 +1551,13 @@ class TextHandler:
         if param_header == None:
             matrix.columns = [f"Cell_{i+1}" for i in range(len(matrix.columns))]
 
-        if matrix.shape[1] == 0:
-            result["warnings"].append("No column is detected? Did you set the 'delimiter' parameter correctly?")
-            
-        if matrix.shape[1] == 1:
-            result["warnings"].append("Only one column is detected? Did you set the 'delimiter' parameter correctly?")
+        if matrix.shape[1] <= 1:
+            # Name the delimiter the lines actually use (e.g. a comma-separated file read with the default tab)
+            hint = delimiter_hint(file_path, param_delim)
+            if matrix.shape[1] == 0:
+                result["warnings"].append(hint or "No column is detected? Did you set the 'delimiter' parameter correctly?")
+            else:
+                result["warnings"].append(hint or "Only one column is detected? Did you set the 'delimiter' parameter correctly?")
 
         if not pd.api.types.is_numeric_dtype(matrix.values):
             result["warnings"].append("Matrix is not numeric, is header / column name set correctly?")

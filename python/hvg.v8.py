@@ -170,12 +170,26 @@ def hvg(args):
         "log_base":         log_base,
     }
 
+    # flavor='cell_ranger' groups genes by percentiles of their mean. Genes detected in no cell all have the same mean (0), so
+    # when more than ~10% of the genes are never detected (a full reference gene list, a subset of cells), bin edges repeat
+    # and pandas fails with "Bin edges must be unique". scanpy already leaves these genes out when it works per batch
+    # (batch_key): do the same without a batch. They cannot be variable, and are reported as not HVG.
+    expressed = None
+    if args.method == "cell_ranger" and batch_values is None:
+        expressed = (matrix_cxg.max(axis=0) != 0) | (matrix_cxg.min(axis=0) != 0)  # reductions: no matrix-sized temporary
+        if not expressed.any():
+            ErrorJSON(f"No gene is detected in any cell of {args.input_meta}: there is no variable gene to find.")
+        if expressed.all():
+            expressed = None
+        else:
+            matrix_cxg = matrix_cxg[:, expressed]  # copy of the detected genes; the full matrix is freed just below
+
     # Build AnnData (cells x genes) and run sc.pp.highly_variable_genes
     import anndata
     adata = anndata.AnnData(X=matrix_cxg)
     del matrix_cxg   # adata.X is now the only reference to the matrix
     adata.obs_names = list(cell_ids)
-    adata.var_names = list(gene_ids)
+    adata.var_names = list(gene_ids) if expressed is None else [g for g, keep in zip(gene_ids, expressed) if keep]
     if log_base is not None:
         adata.uns["log1p"] = {"base": log_base}
     batch_col = None
@@ -197,12 +211,32 @@ def hvg(args):
             inplace     = True,
         )
     except (ValueError, ImportError) as e:
-        ErrorJSON(f"sc.pp.highly_variable_genes failed with method '{args.method}': {e}. "
-                  f"For 'seurat_v3' this usually means skmisc is missing or has a binary incompatibility "
-                  f"with the installed numpy version (try: pip install --upgrade skmisc).")
+        if "Bin edges must be unique" in str(e):
+            ErrorJSON(f"HVG method 'cell_ranger' failed: too many genes have exactly the same mean expression in "
+                      f"{args.input_meta} (the method groups genes by percentiles of their mean). "
+                      f"Use the 'seurat' or 'seurat_v3' method instead.")
+        message = f"sc.pp.highly_variable_genes failed with method '{args.method}': {e}."
+        if args.method == "seurat_v3":
+            message += (" For 'seurat_v3' this usually means skmisc is missing or has a binary incompatibility "
+                        "with the installed numpy version (try: pip install --upgrade skmisc).")
+        ErrorJSON(message)
+
+    hvg_var = adata.var
+    if expressed is not None:
+        # Back to all genes, in file order: the undetected genes are not HVG and have a mean of 0 (as scanpy reports them
+        # per batch); their dispersions stay NaN, so the plot leaves them out.
+        hvg_var = adata.var.reset_index(drop=True)
+        hvg_var.index = np.flatnonzero(expressed)
+        hvg_var = hvg_var.reindex(range(n_genes))
+        hvg_var["highly_variable"] = hvg_var["highly_variable"].eq(True)
+        hvg_var["means"] = hvg_var["means"].fillna(0.0)
+        hvg_var.index = list(gene_ids)
+        n_undetected = int(n_genes - expressed.sum())
+        warnings.append(f"{n_undetected} of {n_genes} genes are detected in no cell: they were left out of the "
+                        f"'cell_ranger' computation and are not HVG.")
 
     # scanpy adds adata.var["highly_variable"] as a boolean column
-    hvg_flags   = adata.var["highly_variable"].values.astype(np.int32)
+    hvg_flags   = hvg_var["highly_variable"].values.astype(np.int32)
     n_hvg_found = int(hvg_flags.sum())
     result["hvg"]["n_hvg_found"] = n_hvg_found
 
@@ -220,7 +254,7 @@ def hvg(args):
         import plotly.graph_objects as go
         import plotly.io as pio
 
-        var_df = adata.var.copy()
+        var_df = hvg_var.copy()
         # Determine y-axis column based on method
         if args.method == "seurat_v3":
             y_col, y_label = "variances_norm",    "Normalized variance"
@@ -263,12 +297,26 @@ def hvg(args):
         pio.write_json(fig, plot_json_path)
         result["plots"].append({"path": plot_json_path, "type": "plotly_json"})
 
-        # Save PNG (requires kaleido)
+        # Save the same plot as PNG with matplotlib: plotly's PNG export (kaleido 1.x) needs a Chrome install
         try:
-            pio.write_image(fig, plot_png_path, format="png", width=800, height=600, scale=1.5)
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig_png, ax = plt.subplots(figsize=(8, 6), dpi=150)  # 1200 x 900 px, like the former 800 x 600 at scale 1.5
+            ax.scatter(x_all[non_mask], y_all[non_mask], s=4, c="#CCCCCC", alpha=0.6, linewidths=0,
+                       label="Other genes", rasterized=True)
+            ax.scatter(x_all[hvg_mask], y_all[hvg_mask], s=9, c="#E87C3E", alpha=0.9, linewidths=0, label="HVG")
+            ax.set_title(f"Highly Variable Genes — {args.method} ({n_hvg_found}/{n_genes} selected)")
+            ax.set_xlabel(x_label)
+            ax.set_ylabel(y_label)
+            ax.spines[["top", "right"]].set_visible(False)
+            ax.legend(loc="upper right", frameon=False)
+            fig_png.tight_layout()
+            fig_png.savefig(plot_png_path, format="png")
+            plt.close(fig_png)
             result["plots"].append({"path": plot_png_path, "type": "png"})
         except Exception as e_png:
-            warnings.append(f"PNG export failed (kaleido may not be installed): {e_png}")
+            warnings.append(f"PNG export failed: {e_png}")
 
     except Exception as e_plot:
         warnings.append(f"Plot generation failed: {e_plot}")

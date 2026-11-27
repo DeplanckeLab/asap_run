@@ -260,6 +260,41 @@ gene_ids <- as.character(h5_in[[GENE_ID_PATH]][])
 rownames(matrix_gxc) <- gene_ids
 colnames(matrix_gxc) <- cell_ids
 
+# Values of one --vars_to_regress cell metadata, as Seurat's regression needs them: numbers stay numeric, text (batch,
+# sample, condition, ...) becomes a factor. as.numeric() on text gave only NA, and the regression failed.
+# Returns NULL, with a warning, for a variable holding one value in every cell: there is nothing to regress.
+regress_values <- function(raw, path, n_cells) {
+  d <- dim(raw)
+  if (!is.null(d) && sum(d > 1) > 1) ErrorJSON(paste0("--vars_to_regress '", path, "' holds several values per cell (", paste(d, collapse = " x "), "): choose a single cell metadata column."))
+  raw <- as.vector(raw)
+  if (length(raw) != n_cells) ErrorJSON(paste0("--vars_to_regress '", path, "' has ", length(raw), " values, for ", n_cells, " cells."))
+  if (is.character(raw) || is.factor(raw)) {
+    txt <- trimws(as.character(raw))
+    txt[is.na(txt) | txt == "" | toupper(txt) %in% c("NA", "NAN")] <- NA
+    num <- suppressWarnings(as.numeric(txt))
+    if (any(!is.na(txt)) && all(is.na(txt) | !is.na(num))) {
+      raw <- num  # numbers stored as text
+    } else {
+      txt[is.na(txt)] <- "(missing)"
+      f <- factor(txt)
+      if (nlevels(f) < 2L) {
+        warn_env$w <- c(warn_env$w, paste0("--vars_to_regress '", path, "' has the same value in every cell: nothing to regress, ignored."))
+        return(NULL)
+      }
+      if (nlevels(f) == n_cells) ErrorJSON(paste0("--vars_to_regress '", path, "' has a different value in every cell (e.g. cell names): it cannot be regressed out. Choose a variable that groups cells, such as a batch or a sample."))
+      return(f)
+    }
+  }
+  vals <- as.numeric(raw)
+  n_missing <- sum(!is.finite(vals))
+  if (n_missing > 0L) ErrorJSON(paste0("--vars_to_regress '", path, "' has no value for ", n_missing, " of ", n_cells, " cells: Seurat cannot regress a variable with missing values."))
+  if (length(unique(vals)) < 2L) {
+    warn_env$w <- c(warn_env$w, paste0("--vars_to_regress '", path, "' has the same value in every cell: nothing to regress, ignored."))
+    return(NULL)
+  }
+  vals
+}
+
 # Read vars_to_regress from LOOM (SCTransform only, comma-separated /col_attrs/ paths)
 vars_meta <- NULL
 if (!is.null(args$vars_to_regress)) {
@@ -268,11 +303,14 @@ if (!is.null(args$vars_to_regress)) {
   for (vp in vtr_paths) {
     vp_h5 <- sub("^/", "", vp)
     if (!h5_in$exists(vp_h5)) ErrorJSON(paste0("--vars_to_regress path '", vp, "' not found in LOOM file."))
+    vals <- regress_values(h5_in[[vp_h5]]$read(), vp, n_cells)
+    if (is.null(vals)) next
     # Internal syntactic name: Seurat writes the names unquoted into a formula ("GENE ~ <vars>"), so a loom column such as
     # "_Depth", "percent.mt-2" or "1st_batch" fails to parse. Also avoids clashes with Seurat's own meta columns.
     vname <- paste0("asap_regress_", length(vars_meta) + 1L)
-    vars_meta[[vname]] <- as.numeric(h5_in[[vp_h5]][])
+    vars_meta[[vname]] <- vals
   }
+  if (length(vars_meta) == 0L) vars_meta <- NULL
 }
 
 # Read residual_features from LOOM (SCTransform only, /row_attrs/ 0/1 path)
@@ -333,6 +371,7 @@ if (args$method %in% c("LogNormalize", "CLR", "RC")) {
     for (vname in names(vars_meta)) {
       vals <- vars_meta[[vname]]
       if (length(zero_cells) > 0) vals <- vals[-zero_cells]
+      if (is.factor(vals)) vals <- droplevels(vals)
       seurat_obj[[vname]] <- vals
     }
   }

@@ -64,6 +64,7 @@ from ensembl_release_names import (  # noqa: E402
     normalize_ensembl_stable_id,
     normalize_ercc_id,
 )
+from text_input_checks import delimiter_hint, html_page_message  # noqa: E402  (sibling module in /srv)
 
 # Gene-detection sanity warnings (percent of input genes)
 HIGH_MISSING_PCT: Final[float] = 90.0 # > this % of genes NOT detected -> probably the wrong organism
@@ -2405,6 +2406,10 @@ class TextHandler:
         if col_mode not in ("none", "first", "last"):
             ErrorJSON(f"Unknown --col value: {col_mode}")
 
+        html_message = html_page_message(file_path)
+        if html_message:
+            ErrorJSON(html_message)
+
         # Read everything as strings first (fast and robust). We cast numeric block in one shot.
         header_fields = None
         if header:
@@ -2432,8 +2437,9 @@ class TextHandler:
         try:
             df = pl.read_csv(file_path, separator=delim, has_header=False, skip_rows=1 if header else 0, infer_schema_length=0, ignore_errors=False, try_parse_dates=False, quote_char='"')
         except Exception as e:
-            ErrorJSON(f"Failed to read text file. {str(e)}")
-        
+            # A delimiter that does not match the file (e.g. the default tab on a comma-separated file with quoted names)
+            ErrorJSON(delimiter_hint(file_path, delim) or f"Failed to read text file. {str(e)}")
+
         df = TextHandler._drop_fully_empty_rows_polars(df)
 
         # A trailing delimiter on data lines makes polars add a fully-empty last column, while the header's trailing
@@ -2466,7 +2472,7 @@ class TextHandler:
                 genes_norm = [f"Gene_{i+1}" for i in range(df.height)]
             else:
                 if df.width < 2:
-                    ErrorJSON("Data rows must have at least 2 columns when --col is first/last.")
+                    ErrorJSON(delimiter_hint(file_path, delim) or "Data rows must have at least 2 columns when --col is first/last.")
                 n_cells = df.width - 1
 
                 # Accept either:
@@ -2508,7 +2514,7 @@ class TextHandler:
                 genes_norm = [f"Gene_{i+1}" for i in range(df.height)]
             else:
                 if df.width < 2:
-                    ErrorJSON("Data rows must have at least 2 columns when --col is first/last.")
+                    ErrorJSON(delimiter_hint(file_path, delim) or "Data rows must have at least 2 columns when --col is first/last.")
                 n_cells = df.width - 1
                 cells = [f"Cell_{i+1}" for i in range(n_cells)]
 
