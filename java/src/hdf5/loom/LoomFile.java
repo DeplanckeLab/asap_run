@@ -2216,8 +2216,23 @@ public class LoomFile
 				else // Vector
 				{
 					FloatArray64 values = from.readFloatArray(m.path);
-					m.nbrow = values.size() - toFilterCells.size();
-					m.nbcol = values.size() - toFilterGenes.size(); // We don't really change the nb of cols. Just for ASAP.
+					// ASAP Annot convention: CELL => 1 x n_cells, GENE => n_genes x 1.
+					// Do not subtract the other axis's filter count from a 1D vector length.
+					if(m.on == MetaOn.CELL)
+					{
+						m.nbrow = 1;
+						m.nbcol = values.size() - toFilterCells.size();
+					}
+					else if(m.on == MetaOn.GENE)
+					{
+						m.nbrow = values.size() - toFilterGenes.size();
+						m.nbcol = 1;
+					}
+					else
+					{
+						m.nbrow = 1;
+						m.nbcol = 1;
+					}
 					
 					if(m.on == MetaOn.CELL)
 					{
@@ -2355,8 +2370,23 @@ public class LoomFile
 				else // Vector
 				{
 					IntArray64 values = from.readIntArray(m.path);
-					m.nbrow = values.size() - toFilterCells.size();
-					m.nbcol = values.size() - toFilterGenes.size(); // We don't really change the nb of cols. Just for ASAP.
+					// ASAP Annot convention: CELL => 1 x n_cells, GENE => n_genes x 1.
+					// Do not subtract the other axis's filter count from a 1D vector length.
+					if(m.on == MetaOn.CELL)
+					{
+						m.nbrow = 1;
+						m.nbcol = values.size() - toFilterCells.size();
+					}
+					else if(m.on == MetaOn.GENE)
+					{
+						m.nbrow = values.size() - toFilterGenes.size();
+						m.nbcol = 1;
+					}
+					else
+					{
+						m.nbrow = 1;
+						m.nbcol = 1;
+					}
 					
 					if(m.on == MetaOn.CELL)
 					{
@@ -2411,8 +2441,23 @@ public class LoomFile
 					{
 						// It's an array stored in a Matrix
 						StringArray64 values = new StringArray64(from.readStringArrayInMatrix(m.path));
-						m.nbrow = values.size() - toFilterCells.size();
-						m.nbcol = values.size() - toFilterGenes.size(); // We don't really change the nb of cols. Just for ASAP.
+						// ASAP Annot convention: CELL => 1 x n_cells, GENE => n_genes x 1.
+						// Do not subtract the other axis's filter count from a 1D vector length.
+						if(m.on == MetaOn.CELL)
+						{
+							m.nbrow = 1;
+							m.nbcol = values.size() - toFilterCells.size();
+						}
+						else if(m.on == MetaOn.GENE)
+						{
+							m.nbrow = values.size() - toFilterGenes.size();
+							m.nbcol = 1;
+						}
+						else
+						{
+							m.nbrow = 1;
+							m.nbcol = 1;
+						}
 						
 						if(m.on == MetaOn.CELL)
 						{
@@ -2459,8 +2504,23 @@ public class LoomFile
 				else // Vector
 				{
 					StringArray64 values = from.readStringArray(m.path);
-					m.nbrow = values.size() - toFilterCells.size();
-					m.nbcol = values.size() - toFilterGenes.size(); // We don't really change the nb of cols. Just for ASAP.
+					// ASAP Annot convention: CELL => 1 x n_cells, GENE => n_genes x 1.
+					// Do not subtract the other axis's filter count from a 1D vector length.
+					if(m.on == MetaOn.CELL)
+					{
+						m.nbrow = 1;
+						m.nbcol = values.size() - toFilterCells.size();
+					}
+					else if(m.on == MetaOn.GENE)
+					{
+						m.nbrow = values.size() - toFilterGenes.size();
+						m.nbcol = 1;
+					}
+					else
+					{
+						m.nbrow = 1;
+						m.nbcol = 1;
+					}
 					
 					if(m.on == MetaOn.CELL)
 					{
