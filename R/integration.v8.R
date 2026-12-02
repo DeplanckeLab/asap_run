@@ -281,6 +281,12 @@ merge_col_attr_with_missing <- function(parts, headers, key) {
   do.call(c, out)
 }
 
+# R sparse matrices (Matrix dgCMatrix) index their non-zero values with 32-bit integers: the merged matrix cannot hold
+# more than 2^31 - 1. Count them while reading and stop early with a clear message, instead of a cryptic Matrix error
+# or the process being killed after filling the memory.
+R_SPARSE_MAX_NNZ <- .Machine$integer.max
+nnz_read <- new.env(parent = emptyenv()); nnz_read$n <- 0; nnz_read$cells <- 0
+
 read_matrix_subset <- function(loom_path, keep_idx) {
   h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
   ds <- h5[["matrix"]]
@@ -296,6 +302,14 @@ read_matrix_subset <- function(loom_path, keep_idx) {
     r1 <- min(b * block_sz, nc)
     slab <- ds[r0:r1, ]                   # (block_cells x n_genes_total), contiguous
     parts[[b]] <- Matrix::Matrix(slab[, keep_idx, drop = FALSE], sparse = TRUE)
+    nnz_read$n     <- nnz_read$n + Matrix::nnzero(parts[[b]])
+    nnz_read$cells <- nnz_read$cells + (r1 - r0 + 1L)
+    if (nnz_read$n > R_SPARSE_MAX_NNZ) {
+      ErrorJSON(paste0("The selected projects hold more than ", format(R_SPARSE_MAX_NNZ, big.mark = ","),
+                       " non-zero values (reached after ", format(nnz_read$cells, big.mark = ","), " of ",
+                       format(n_cells, big.mark = ","), " cells): more than R can hold in one sparse matrix. ",
+                       "Integrate fewer cells, for example by filtering the projects first or integrating fewer of them."))
+    }
   }
   do.call(rbind, parts)
 }
@@ -375,6 +389,8 @@ safe_cells <- gsub("_", "-", cell_ids_all)
 safe_genes <- make.unique(gsub("_", "-", as.character(common)))
 rownames(counts_gxc) <- safe_genes
 colnames(counts_gxc) <- safe_cells
+# counts_gxc holds the same values: free the cells x genes copy (one full sparse matrix, ~12 bytes per non-zero)
+rm(X_cxg); invisible(gc(verbose = FALSE))
 
 ## ── Run integration ──────────────────────────────────────────────────────────
 
@@ -409,7 +425,9 @@ invisible(if (args$method == "uncorrected") {
   seurat <- build_seurat(counts_gxc, batch_labels)
   seurat <- capture_warnings(NormalizeData(seurat, normalization.method = "LogNormalize", scale.factor = 1e4, verbose = FALSE))
   seurat <- capture_warnings(FindVariableFeatures(seurat, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
-  seurat <- capture_warnings(ScaleData(seurat, features = rownames(seurat), verbose = FALSE))
+  # Scale only the genes RunPCA uses. Scaling all genes built a dense genes x cells matrix (8 bytes per value: about
+  # 140 GB for 16,000 genes x 1 million cells) and the process was killed without output; the PCA is the same.
+  seurat <- capture_warnings(ScaleData(seurat, features = VariableFeatures(seurat), verbose = FALSE))
   n_pcs_used <- capped_npcs(seurat)
   seurat <- capture_warnings(RunPCA(seurat, features = VariableFeatures(seurat), npcs = n_pcs_used, verbose = FALSE))
   if (!is.null(args$convergence_plot)) {
@@ -482,8 +500,9 @@ write_dataset <- function(h5, path, data) {
   else h5[[path_h5]] <- data
 }
 
-# Matrix: write dense (n_genes x n_cells) in cell blocks; hdf5r reverses dims on write
-write_matrix <- function(h5, X_cxg, n_cells, n_genes) {
+# Matrix: write dense (n_genes x n_cells) in cell blocks; hdf5r reverses dims on write.
+# counts_gxc is genes x cells (CSC): a block of cells is a cheap column slice, transposed to cells x genes for hdf5r.
+write_matrix <- function(h5, counts_gxc, n_cells, n_genes) {
   chunk_g <- min(n_genes, LOOM_CHUNK_GENES); chunk_c <- min(n_cells, LOOM_CHUNK_CELLS)
   space <- H5S$new("simple", dims = c(n_cells, n_genes), maxdims = c(n_cells, n_genes))
   dcpl  <- H5P_DATASET_CREATE$new(); dcpl$set_chunk(c(chunk_c, chunk_g)); dcpl$set_deflate(LOOM_GZIP_LEVEL)
@@ -491,7 +510,7 @@ write_matrix <- function(h5, X_cxg, n_cells, n_genes) {
   block_sz <- LOOM_CHUNK_CELLS; n_blk <- ceiling(n_cells / block_sz)
   for (b in seq_len(n_blk)) {
     c0 <- (b - 1L) * block_sz + 1L; c1 <- min(b * block_sz, n_cells)
-    ds[c0:c1, ] <- as.matrix(X_cxg[c0:c1, , drop = FALSE])
+    ds[c0:c1, ] <- t(as.matrix(counts_gxc[, c0:c1, drop = FALSE]))
   }
 }
 
@@ -554,7 +573,7 @@ if (!is.null(pca_emb))   write_dataset(h5_out, "/col_attrs/_pca", t(pca_emb))
 if (!is.null(embedding)) write_dataset(h5_out, embedding_path, t(embedding))
 
 # Matrix
-write_matrix(h5_out, X_cxg, n_cells, n_genes)
+write_matrix(h5_out, counts_gxc, n_cells, n_genes)
 invisible(h5_out$close_all())
 
 ## ── Minimal JSON ──────────────────────────────────────────────────────────────
