@@ -6,13 +6,14 @@
 #
 # Workflow:
 #   1. Read N input LOOM files (each produced by parse.v8.py).
-#   2. Restrict to common genes (matched on /row_attrs/Accession Ensembl IDs).
+#   2. Restrict to common genes, matched on /row_attrs/Accession (Ensembl IDs) or, for genes not in the DB
+#      (Accession "__unknown"), on /row_attrs/Original_Gene. Rows of one input that share a gene are summed.
 #   3. Concatenate cells across files.
 #   4. Transfer/merge metadata:
 #        - per-cell /col_attrs/* from the UNION of inputs are concatenated across cells;
 #          absent values in any input are filled with typed missing values
 #        - per-gene /row_attrs/* are taken from the first input carrying that key,
-#          subset to common genes
+#          at the first row of each common gene
 #        - metadata that parse.v8.py recomputes is omitted to avoid stale fields
 #   5. Run the integration method; for corrected methods store the embedding under /col_attrs/.
 #   6. Write a new LOOM file and emit a minimal output.json.
@@ -30,9 +31,11 @@
 HELP_TEXT <- "
 Integration Script (single-cell) — Seurat backend
 
-Reads N LOOM files (parsed via parse.v8.py), restricts to common Ensembl genes,
-concatenates cells, transfers metadata, runs integration, and writes a new LOOM
-intended to be re-parsed by parse.v8.py (which recomputes all heavy statistics).
+Reads N LOOM files (parsed via parse.v8.py), restricts to common genes (Ensembl
+ID, or original identifier for genes not in the database; rows of one file that
+share a gene are summed), concatenates cells, transfers metadata, runs
+integration, and writes a new LOOM intended to be re-parsed by parse.v8.py
+(which recomputes all heavy statistics).
 
 Options:
   --input_looms       Comma-separated list of input LOOM file paths.        [required]
@@ -226,12 +229,13 @@ read_loom_header <- function(loom_path) {
   accession <- read_str_dataset(h5, "row_attrs/Accession")
   if (is.null(accession)) ErrorJSON(paste0("'", loom_path, "': /row_attrs/Accession not found (run parse.v8.py first)."))
   cell_ids       <- read_str_dataset(h5, "col_attrs/CellID");        if (is.null(cell_ids))       cell_ids       <- paste0("Cell_", seq_len(n_cells))
-  original_genes <- read_str_dataset(h5, "row_attrs/Original_Gene"); if (is.null(original_genes)) original_genes <- accession
+  original_genes <- read_str_dataset(h5, "row_attrs/Original_Gene"); has_original_gene <- !is.null(original_genes)
+  if (!has_original_gene) original_genes <- accession
   col_keys <- list_attr_keys(h5, "col_attrs", n_cells)
   row_keys <- list_attr_keys(h5, "row_attrs", n_genes)
   list(loom_path = loom_path, n_genes = n_genes, n_cells = n_cells,
        accession = accession, cell_ids = cell_ids, original_genes = original_genes,
-       col_keys = col_keys, row_keys = row_keys)
+       has_original_gene = has_original_gene, col_keys = col_keys, row_keys = row_keys)
 }
 
 read_attr_vec <- function(loom_path, path) {
@@ -287,7 +291,9 @@ merge_col_attr_with_missing <- function(parts, headers, key) {
 R_SPARSE_MAX_NNZ <- .Machine$integer.max
 nnz_read <- new.env(parent = emptyenv()); nnz_read$n <- 0; nnz_read$cells <- 0
 
-read_matrix_subset <- function(loom_path, keep_idx) {
+# keep_idx: the gene columns to read. sum_map (optional): sparse length(keep_idx) x n_out 0/1 matrix that adds the
+# columns of one gene together; applied per cell block so that only the summed, sparse block is kept.
+read_matrix_subset <- function(loom_path, keep_idx, sum_map = NULL) {
   h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
   ds <- h5[["matrix"]]
   nc <- as.integer(ds$dims[1])           # reversed dims: [1]=n_cells, [2]=n_genes_total
@@ -302,6 +308,7 @@ read_matrix_subset <- function(loom_path, keep_idx) {
     r1 <- min(b * block_sz, nc)
     slab <- ds[r0:r1, ]                   # (block_cells x n_genes_total), contiguous
     parts[[b]] <- Matrix::Matrix(slab[, keep_idx, drop = FALSE], sparse = TRUE)
+    if (!is.null(sum_map)) parts[[b]] <- parts[[b]] %*% sum_map
     nnz_read$n     <- nnz_read$n + Matrix::nnzero(parts[[b]])
     nnz_read$cells <- nnz_read$cells + (r1 - r0 + 1L)
     if (nnz_read$n > R_SPARSE_MAX_NNZ) {
@@ -318,15 +325,67 @@ headers <- lapply(input_loom_list, read_loom_header)
 
 ## ── Common-gene intersection ────────────────────────────────────────────────
 
+# Accession is not unique within an input: R copies (Flg, Flg.1, Flg.2) and a symbol with its alias are parsed to one
+# Ensembl ID, and every gene not in the DB has Accession "__unknown". So a gene is keyed by its Ensembl ID ("A:..."),
+# or, when not in the DB, by its original identifier in lower case ("U:..."); rows without either key are dropped.
+# All rows of one input with the same key are summed into one gene row (nothing is lost), and keys present in every
+# input are kept, in the first input's row order.
+gene_keys <- function(h) {
+  acc   <- h$accession
+  known <- !is.na(acc) & acc != "" & acc != "__unknown"
+  key   <- rep(NA_character_, length(acc))
+  key[known] <- paste0("A:", acc[known])
+  if (h$has_original_gene) {
+    og     <- trimws(h$original_genes)
+    usable <- !known & !is.na(og) & og != "" & og != "__unknown"
+    key[usable] <- paste0("U:", tolower(og[usable]))
+  }
+  key
+}
+for (i in seq_along(headers)) headers[[i]]$key <- gene_keys(headers[[i]])
+
 common <- NULL
 for (h in headers) {
-  valid <- h$accession[!is.na(h$accession) & h$accession != "" & h$accession != "__unknown"]
-  valid <- valid[!duplicated(valid)]
+  valid <- unique(h$key[!is.na(h$key)])
   common <- if (is.null(common)) valid else intersect(common, valid)
 }
 if (length(common) == 0) ErrorJSON("No common Ensembl gene IDs across input LOOM files.")
 n_genes <- length(common)
 n_cells <- sum(vapply(headers, function(h) h$n_cells, integer(1)))
+common_unknown   <- startsWith(common, "U:")
+common_accession <- ifelse(common_unknown, "__unknown", substring(common, 3L))
+
+# Per input: first_idx = first row of each common gene (names, per-gene attributes); read_idx = the rows to read;
+# sum_map = sparse rows x genes 0/1 matrix adding up the rows of one gene, only when some gene has several rows (an
+# input without repeats is read exactly as before).
+n_summed <- integer(length(headers))
+for (i in seq_along(headers)) {
+  pos  <- match(headers[[i]]$key, common)
+  rows <- which(!is.na(pos))
+  headers[[i]]$first_idx <- match(seq_len(n_genes), pos)
+  n_summed[i] <- length(rows) - n_genes
+  if (n_summed[i] > 0L) {
+    headers[[i]]$read_idx <- rows
+    headers[[i]]$sum_map  <- Matrix::sparseMatrix(i = seq_along(rows), j = pos[rows], x = 1, dims = c(length(rows), n_genes))
+  } else {
+    headers[[i]]$read_idx <- headers[[i]]$first_idx
+  }
+}
+if (sum(n_summed) > 0L) {
+  where <- vapply(which(n_summed > 0L), function(i) paste0(n_summed[i], " in '", headers[[i]]$loom_path, "'"), character(1))
+  add_warning(paste0("Summed ", sum(n_summed), " gene rows into another row of the same gene in the same file (same Ensembl ID, ",
+                     "e.g. R copies such as Flg.1, or same original identifier for genes not in the database), so no counts ",
+                     "are lost: ", paste(where, collapse = ", "), "."))
+}
+unknown_keys <- unique(unlist(lapply(headers, function(h) h$key[!is.na(h$key) & startsWith(h$key, "U:")])))
+n_unkeyed    <- sum(vapply(headers, function(h) sum(is.na(h$key)), integer(1)))
+if (length(unknown_keys) > 0L || n_unkeyed > 0L) {
+  msg <- paste0("Genes not found in the gene database (Accession __unknown) were matched across files by their original ",
+                "identifier (case-insensitive): ", sum(common_unknown), " kept (present in every file), ",
+                length(unknown_keys) - sum(common_unknown), " dropped (missing from at least one file).")
+  if (n_unkeyed > 0L) msg <- paste0(msg, " Gene rows with neither an Ensembl ID nor an original identifier dropped: ", n_unkeyed, ".")
+  add_warning(msg)
+}
 
 ## ── col_attrs keys to merge ─────────────────────────────────────────────────
 
@@ -350,12 +409,11 @@ blocks_cxg      <- vector("list", length(headers))
 for (i in seq_along(headers)) {
   h   <- headers[[i]]
   bp  <- batch_list[i]
-  idx_map  <- setNames(seq_along(h$accession), h$accession)
-  keep_idx <- as.integer(idx_map[common])
+  keep_idx <- h$first_idx
   if (any(is.na(keep_idx))) ErrorJSON(paste0("Gene reordering mismatch in '", h$loom_path, "'."))
   if (is.null(keep_idx_first)) keep_idx_first <- keep_idx
 
-  blocks_cxg[[i]] <- tryCatch(read_matrix_subset(h$loom_path, keep_idx),
+  blocks_cxg[[i]] <- tryCatch(read_matrix_subset(h$loom_path, h$read_idx, h$sum_map),
                               error = function(e) ErrorJSON(paste0("Failed to read /matrix from '", h$loom_path, "': ", conditionMessage(e))))
   cell_offsets[i + 1L] <- cell_offsets[i] + h$n_cells
   if (is.null(orig_genes_kept)) orig_genes_kept <- h$original_genes[keep_idx]
@@ -384,9 +442,9 @@ rm(blocks_cxg); invisible(gc(verbose = FALSE))
 counts_gxc <- methods::as(Matrix::t(X_cxg), "CsparseMatrix")   # genes x cells, dgCMatrix (Seurat expects CSC)
 # Seurat rewrites underscores in feature/cell names to '-' and would warn on each.
 # Pre-sanitize to avoid the warning flood. Cell IDs are already unique (suffixed
-# with _ASAP_<i>); make.unique on genes guards against any duplicate accession.
+# with _ASAP_<i>); make.unique on genes tells the kept "__unknown" genes apart.
 safe_cells <- gsub("_", "-", cell_ids_all)
-safe_genes <- make.unique(gsub("_", "-", as.character(common)))
+safe_genes <- make.unique(gsub("_", "-", as.character(common_accession)))
 rownames(counts_gxc) <- safe_genes
 colnames(counts_gxc) <- safe_cells
 # counts_gxc holds the same values: free the cells x genes copy (one full sparse matrix, ~12 bytes per non-zero)
@@ -519,7 +577,7 @@ write_matrix <- function(h5, counts_gxc, n_cells, n_genes) {
 write_dataset(h5_out, "/col_attrs/CellID",        cell_ids_all)
 write_dataset(h5_out, "/col_attrs/_OrigFile",     orig_ident)
 write_dataset(h5_out, "/col_attrs/_Batch",        batch_labels)
-write_dataset(h5_out, "/row_attrs/Accession",     common)
+write_dataset(h5_out, "/row_attrs/Accession",     common_accession)
 write_dataset(h5_out, "/row_attrs/Original_Gene", orig_genes_kept)
 
 # Transfer per-cell metadata from the union of inputs (concatenate across cells).
@@ -561,8 +619,7 @@ if (length(dropped_row_keys) > 0)
 for (k in transfer_row_keys) {
   src_i <- which(vapply(headers, function(h) k %in% h$row_keys, logical(1)))[1]
   h <- headers[[src_i]]
-  idx_map <- setNames(seq_along(h$accession), h$accession)
-  keep_idx <- as.integer(idx_map[common])
+  keep_idx <- h$first_idx
   vals <- read_attr_vec(h$loom_path, paste0("row_attrs/", k))
   write_dataset(h5_out, paste0("/row_attrs/", k), vals[keep_idx])
 }
