@@ -285,13 +285,24 @@ def compute_feature_names(
     ensembl_subdomain: str,
     ensembl_db_name: str,
     release: int,
+    original_names: list[str] | None = None,
 ) -> list[str]:
-    """Build scFAIR feature_name vector aligned to accessions."""
+    """Build scFAIR feature_name vector aligned to accessions.
+
+    original_names: the user's identifier of each gene (loom Original_Gene, else Gene). A gene without an Ensembl
+    ID (Accession "__unknown") is named by it, as parse.v8.py does, instead of "__unknown".
+    """
     if biotypes is None:
         biotypes = ["gene"] * len(accessions)
     if len(biotypes) != len(accessions):
         raise ValueError(
             f"biotypes length {len(biotypes)} != accessions length {len(accessions)}"
+        )
+    if original_names is None:
+        original_names = [""] * len(accessions)
+    if len(original_names) != len(accessions):
+        raise ValueError(
+            f"original_names length {len(original_names)} != accessions length {len(accessions)}"
         )
 
     gene_ids = []
@@ -310,14 +321,14 @@ def compute_feature_names(
     )
 
     out: list[str] = []
-    for acc, bt in zip(accessions, biotypes):
+    for acc, bt, orig in zip(accessions, biotypes, original_names):
         if str(bt) == "spike-in" or (acc and str(acc).upper().startswith("ERCC")):
             ercc = normalize_ercc_id(acc) or str(acc).strip()
             out.append(f"{ercc} (spike-in control)")
             continue
         stable = normalize_ensembl_stable_id(acc)
         if not stable:
-            out.append(str(acc or "").strip() or "unknown")
+            out.append(str(orig or "").strip() or "unknown")
             continue
         out.append(release_names.get(stable, stable))
     return out

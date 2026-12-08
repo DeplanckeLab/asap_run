@@ -339,6 +339,20 @@ def fix_h5ad(
     return report
 
 
+def _original_gene_names(hf: h5py.File, n_genes: int) -> list[str]:
+    """Per gene: Original_Gene (the identifier in the user's file), else Gene, else ""."""
+    columns = [
+        _read_1d_strings(hf[path])
+        for path in ("row_attrs/Original_Gene", "row_attrs/Gene")
+        if path in hf and isinstance(hf[path], h5py.Dataset)
+    ]
+    columns = [c for c in columns if len(c) == n_genes]
+    names = []
+    for i in range(n_genes):
+        names.append(next((c[i].strip() for c in columns if c[i].strip()), ""))
+    return names
+
+
 def fix_loom(
     loom_path: str,
     *,
@@ -364,6 +378,8 @@ def fix_loom(
         accessions = (
             _read_1d_strings(hf["row_attrs/Accession"]) if not schema_only else []
         )
+        # Name of the genes without an Ensembl ID ("__unknown"): the user's identifier, as parse.v8.py writes it.
+        original_names = _original_gene_names(hf, len(accessions)) if not schema_only else []
         if not schema_only and "row_attrs/feature_biotype" in hf:
             biotypes = _read_1d_strings(hf["row_attrs/feature_biotype"])
         else:
@@ -421,6 +437,7 @@ def fix_loom(
             ensembl_subdomain=subdomain,
             ensembl_db_name=db_name,
             release=release,
+            original_names=original_names,
         )
         changed = (
             len(new_fn)
