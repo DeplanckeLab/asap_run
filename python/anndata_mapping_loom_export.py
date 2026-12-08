@@ -131,8 +131,29 @@ def _pandas_index_name_for_h5ad(h5ad_index_key: str | None) -> str | None:
     return key
 
 
-def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int, n_cells: int):
-    """Build obs/var/obsm/varm from mapping (+ 1D attrs under obs_path/var_path)."""
+def unique_var_index(values: list[str]) -> tuple[list[str], int]:
+    """Var index made unique the way AnnData's var_names_make_unique does (later repeats get -1, -2, ...).
+
+    A loom's Accession is not unique when several genes map to one Ensembl ID or when several genes are not found
+    (all "__unknown"); AnnData needs a unique var index. Returns the unique values and how many were renamed.
+    """
+    import pandas as pd
+    from anndata.utils import make_index_unique
+
+    index = pd.Index(values)
+    if index.is_unique:
+        return list(values), 0
+    unique = make_index_unique(index)
+    return list(unique), int((unique != index).sum())
+
+
+def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int, n_cells: int,
+                            warnings: list[str] | None = None):
+    """Build obs/var/obsm/varm from mapping (+ 1D attrs under obs_path/var_path).
+
+    A repeated var index (Accession) is made unique, the loom's own values kept in var[var_index_key], and a
+    warning appended to `warnings` when given.
+    """
     import pandas as pd
 
     obs_path = mapping.get("obs_path") or "/col_attrs"
@@ -163,10 +184,8 @@ def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int
         raise ValueError(f"{obs_index_key} length {len(obs_index)} != n_cells {n_cells}")
     if len(var_index) != n_genes:
         raise ValueError(f"{var_index_key} length {len(var_index)} != n_genes {n_genes}")
-    if len(set(var_index)) != n_genes:
-        raise ValueError(
-            f"{var_index_key} values are not unique ({len(set(var_index))} unique / {n_genes})"
-        )
+    loom_var_index = var_index
+    var_index, n_renamed = unique_var_index(var_index)
 
     # _index is AnnData-reserved (H5AD index dataset name); loom often has a redundant copy.
     reserved_obs = {obs_index_key, "obs_names", "cell_names", "CellName", "_index"}
@@ -197,6 +216,20 @@ def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int
         if vals.ndim != 1:
             continue
         var_data[key] = vals
+
+    if n_renamed:
+        # The index no longer equals the loom's IDs: keep those as a column (e.g. var["Accession"]).
+        var_data[var_index_key] = np.asarray(loom_var_index, dtype=object)
+        repeated = sorted({v for v, u in zip(loom_var_index, var_index) if v != u})
+        message = (
+            f"{n_renamed} of {n_genes} genes repeat a {var_index_key} value of another gene (e.g. "
+            f"{', '.join(repeated[:3])}): the H5AD gene index (var_names) was made unique by adding -1, -2, ... "
+            f"to the repeats, as AnnData's var_names_make_unique does; the loom's values are kept in "
+            f"var['{var_index_key}']."
+        )
+        print(f"WARNING: {message}", flush=True)
+        if warnings is not None:
+            warnings.append(message)
 
     # Loom supplies values via obs_index_key/var_index_key; H5AD index dataset
     # names come from h5ad_*_index_key (default _index, matching CellXGene).

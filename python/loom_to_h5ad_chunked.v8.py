@@ -258,11 +258,13 @@ def extract_obs_var_obsm(ds):
     var_index = _as_1d_object_strings(ds.ra["Accession"])
     if len(var_index) != n_genes:
         raise ValueError(f"Accession length {len(var_index)} != n_genes {n_genes}")
-    if len(set(var_index)) != n_genes:
-        raise ValueError(
-            f"Accession values are not unique ({len(set(var_index))} unique / {n_genes})"
-        )
-    var = pd.DataFrame(var_data, index=pd.Index(var_index, name=None))
+    # Same rule as build_obs_var_obsm_varm: repeated Accessions are made unique, the loom's values kept as a column
+    from anndata_mapping_loom_export import unique_var_index
+
+    unique_index, n_renamed = unique_var_index(var_index)
+    if n_renamed:
+        var_data["Accession"] = np.asarray(var_index, dtype=object)
+    var = pd.DataFrame(var_data, index=pd.Index(unique_index, name=None))
 
     return obs, var, obsm
 
@@ -565,6 +567,7 @@ def convert_chunked(
     *,
     chunk_cells: int,
     tmp_parent: str,
+    warnings: list[str] | None = None,
 ) -> tuple[int, int, dict]:
     import h5py
     from anndata_mapping_loom_export import (
@@ -585,7 +588,7 @@ def convert_chunked(
 
     with h5py.File(loom_file, "r") as hf:
         n_genes, n_cells = matrix_shape(hf, x_path)
-        obs, var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells)
+        obs, var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells, warnings=warnings)
 
     if chunk_cells <= 0:
         raise ValueError("chunk_cells must be positive")
@@ -698,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.isfile(loom_file):
         fail(f"Input loom not found: {loom_file}", output_json)
 
+    warnings: list[str] = []
     try:
         apply_numpy_compat()
         print(
@@ -710,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             h5ad_file,
             chunk_cells=args.chunk_cells,
             tmp_parent=output_dir,
+            warnings=warnings,
         )
     except Exception as exc:  # noqa: BLE001 - surface any convert failure in output.json
         for path in (h5ad_file, f"{h5ad_file}.partial"):
@@ -741,6 +746,8 @@ def main(argv: list[str] | None = None) -> int:
         "anndata_mapping_x_path": mapping.get("x_path"),
         "anndata_mapping_raw_x_path": mapping.get("raw_x_path"),
     }
+    if warnings:
+        payload["warnings"] = warnings
     write_output_json(output_json, payload)
     print(
         f"Wrote {h5ad_file} ({payload['output_h5ad_bytes']} bytes, "
