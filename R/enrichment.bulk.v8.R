@@ -36,6 +36,9 @@ Options:
                            If provided, background = filter-passing genes that
                            map to the DB.  If omitted, background = genes with
                            non-NA p-value in the DEA matrix (genes actually tested).
+                           The mask is matched to the DEA rows by their stable_id
+                           column (/row_attrs/_StableID), or by ensembl_id for
+                           DEA matrices written before that column existed.
                            Example: /row_attrs/filter_pass
 
   -- Gene selection (Fisher / clusterProfiler foreground only) -----------------
@@ -64,6 +67,11 @@ Options:
 
 DB connection:
   Reads POSTGRES_USER and POSTGRES_PASSWORD from environment variables.
+
+Several DEA rows can share an Ensembl ID (R make.unique copies such as Flg, Flg.1).
+fgsea ranks one statistic per Ensembl ID: the copy with the highest mean of the
+'Avg. Exp.' columns (the expression measure closest to DESeq2's baseMean that the
+DEA matrix holds); a warning reports how many rows were left out.
 
 Output stored in LOOM (/attrs/):
   A (n_genesets x 7) string matrix identical to output.tsv.
@@ -187,6 +195,27 @@ warn_env         <- new.env(parent = emptyenv()); warn_env$w <- character(0)
 capture_warnings <- function(expr) withCallingHandlers(expr, warning = function(w) { warn_env$w <- c(warn_env$w, conditionMessage(w)); invokeRestart("muffleWarning") })
 fmt_val          <- function(x) { if (is.null(x) || (length(x)==1 && is.na(x))) return("NA"); if (is.infinite(x) && x>0) return("Inf"); if (is.infinite(x) && x<0) return("-Inf"); as.character(x) }
 parse_numvec     <- function(x) suppressWarnings(as.numeric(ifelse(x == "NA", NA_character_, x)))
+# _StableID as text, as de.bulk.v8.R / de.v8.py write it ("100000", never "1e+05")
+stable_id_text   <- function(x) if (is.double(x)) sprintf("%.0f", x) else as.character(x)
+
+# Filter mask (LOOM row order) -> DEA row order. DEA rows are matched by stable_id (/row_attrs/_StableID, unique per
+# row) when the DEA has that column; older DEA matrices only have ensembl_id, which repeats for R make.unique copies
+# and "__unknown" genes, so each of those takes the first LOOM row with its ID. Unmatched rows are not kept.
+realign_filter_mask <- function(mask, dea_stable_ids, loom_stable_ids, dea_ensembl_ids, loom_accessions) {
+  idx <- if (!is.null(dea_stable_ids) && !is.null(loom_stable_ids)) match(dea_stable_ids, loom_stable_ids) else match(dea_ensembl_ids, loom_accessions)
+  out <- mask[idx]
+  out[is.na(out)] <- FALSE
+  out
+}
+
+# Indices (in DEA order) of the rows fgsea ranks: one per Ensembl ID. Among rows sharing an ID (R make.unique copies)
+# the one with the highest expression is kept, ties and missing expression resolved by DEA order (most significant first).
+one_row_per_ensembl_id <- function(idx, ensembl_ids, expr_level) {
+  if (length(idx) == 0) return(idx)
+  lvl <- if (is.null(expr_level)) rep(NA_real_, length(idx)) else expr_level[idx]
+  ord <- idx[order(ensembl_ids[idx], -lvl, idx, na.last = TRUE)]
+  sort(ord[!duplicated(ensembl_ids[ord])])
+}
 
 ## ── DB helpers ────────────────────────────────────────────────────────────────
 
@@ -239,9 +268,10 @@ if (!is.null(args$filter_meta)) {
   if (!h5_in$exists(fmask_path)) ErrorJSON(paste0("Filter mask '", args$filter_meta, "' not found in LOOM."))
   filter_mask <- as.logical(h5_in[[fmask_path]][])
   # The mask is in LOOM gene order, but de.bulk.v8.R writes the DEA rows sorted by significance:
-  # keep the LOOM accessions so the mask can be realigned to the DEA rows below.
-  if (!h5_in$exists("row_attrs/Accession")) ErrorJSON("--filter_meta requires /row_attrs/Accession in the LOOM, to align the filter mask with the DEA matrix rows.")
-  filter_mask_acc <- as.character(h5_in[["row_attrs/Accession"]][])
+  # keep the LOOM row keys so the mask can be realigned to the DEA rows below.
+  filter_mask_sid <- if ("stable_id" %in% dea_cols && h5_in$exists("row_attrs/_StableID")) stable_id_text(h5_in[["row_attrs/_StableID"]][]) else NULL
+  if (is.null(filter_mask_sid) && !h5_in$exists("row_attrs/Accession")) ErrorJSON("--filter_meta requires /row_attrs/Accession in the LOOM, to align the filter mask with the DEA matrix rows.")
+  filter_mask_acc <- if (h5_in$exists("row_attrs/Accession")) as.character(h5_in[["row_attrs/Accession"]][]) else NULL
 }
 
 h5_in$close_all()
@@ -253,10 +283,15 @@ get_dea_col <- function(nm) {
 }
 
 ensembl_ids  <- get_dea_col("ensembl_id")
+stable_ids   <- if ("stable_id" %in% dea_cols) get_dea_col("stable_id") else NULL
 log_fc       <- parse_numvec(get_dea_col("log Fold-Change"))
 pval_dea     <- parse_numvec(get_dea_col("p-value"))
 fdr_dea      <- parse_numvec(get_dea_col("FDR"))
 n_genes_total <- length(ensembl_ids)
+# Expression level per DEA row: mean of the two group averages (de.bulk.v8.R: raw counts; de.v8.py: input matrix)
+avg_cols     <- dea_cols[startsWith(tolower(dea_cols), "avg")]
+expr_level   <- if (length(avg_cols) >= 2) rowMeans(cbind(parse_numvec(get_dea_col(avg_cols[1])), parse_numvec(get_dea_col(avg_cols[2]))), na.rm = TRUE) else NULL
+if (!is.null(expr_level)) expr_level[is.nan(expr_level)] <- NA_real_
 
 ## ── Connect to DB and fetch gene sets ────────────────────────────────────────
 
@@ -273,9 +308,8 @@ dbid_to_ens <- db_data$dbid_to_ens
 
 if (!is.null(filter_mask)) {
   if (length(filter_mask) != n_genes_total) ErrorJSON(paste0("Filter mask length (", length(filter_mask), ") != number of genes in DEA matrix (", n_genes_total, ")."))
-  # Realign the LOOM-ordered mask to the (sorted) DEA row order by accession; unmatched or NA -> not kept
-  filter_mask <- filter_mask[match(ensembl_ids, filter_mask_acc)]
-  filter_mask[is.na(filter_mask)] <- FALSE
+  # Realign the LOOM-ordered mask to the (sorted) DEA row order; unmatched or NA -> not kept
+  filter_mask <- realign_filter_mask(filter_mask, stable_ids, filter_mask_sid, ensembl_ids, filter_mask_acc)
   bg_mask <- filter_mask & !is.na(ensembl_ids) & (ensembl_ids %in% names(ens_to_dbid))
   warn_env$w <- c(warn_env$w, paste0("Background restricted to ", sum(filter_mask), " filter-passing genes (--filter_meta)."))
 } else {
@@ -416,9 +450,15 @@ if (args$method %in% ORA_METHODS) {
 
   # Ranked list: all background genes with valid log FC, sorted by log FC (no --top_n)
   # bg_mask already restricts to filter-passing + DB-mapped genes
-  gsea_mask    <- bg_mask & !is.na(log_fc)
-  ranked_stats <- setNames(log_fc[gsea_mask], ensembl_ids[gsea_mask])
-  ranked_stats <- ranked_stats[!duplicated(names(ranked_stats))]  # deduplicate
+  gsea_idx     <- which(bg_mask & !is.na(log_fc))
+  # fgsea needs one statistic per gene: rows sharing an Ensembl ID (R make.unique copies) are collapsed to the most expressed
+  gsea_keep    <- one_row_per_ensembl_id(gsea_idx, ensembl_ids, expr_level)
+  n_collapsed  <- length(gsea_idx) - length(gsea_keep)
+  if (n_collapsed > 0) {
+    rule <- if (is.null(expr_level)) "the first one in DEA order (no average-expression columns in the DEA)" else paste0("the one with the highest mean of '", avg_cols[1], "' and '", avg_cols[2], "'")
+    warn_env$w <- c(warn_env$w, paste0("fgsea: ", n_collapsed, " DEA row(s) share an Ensembl ID with another row (R make.unique copies such as Flg, Flg.1); one row per Ensembl ID was ranked, ", rule, ", and the other ", n_collapsed, " were left out."))
+  }
+  ranked_stats <- setNames(log_fc[gsea_keep], ensembl_ids[gsea_keep])
   n_foreground <- length(ranked_stats)
 
   if (n_foreground == 0) ErrorJSON("No valid ranked genes for fgsea. Check DEA input and --filter_meta.")
