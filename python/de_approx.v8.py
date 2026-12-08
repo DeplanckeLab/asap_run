@@ -54,7 +54,7 @@ BATCH_SUPPORT:      Final[set] = {"deseq2"}
 DE_HEADERS: Final[list] = ["log Fold-Change", "p-value", "FDR", "Avg. Exp. Group 1", "Avg. Exp. Group 2", "Tau", "Specificity"]
 DE_NB_COLS: Final[int] = len(DE_HEADERS)  # Number of DE statistic columns per comparison
 
-# FindAllMarkers (each group vs. rest): 10 columns — tested group label, ids, gene name, then seven stats
+# FindAllMarkers (each group vs. rest): 11 columns — tested group label, ids, gene name, stable_id, then seven stats
 FIND_ALL_MARKERS_GROUP_HEADER: Final[str] = "Compared group"
 DE_HEADERS_FIND_ALL: Final[list[str]] = [
     "log Fold-Change",
@@ -79,13 +79,17 @@ TAU_SCOPES: Final[tuple] = ("all-groups", "comparison")
 # with this sentinel instead of being dropped. It is excluded from category lists and from tau.
 OUT_OF_UNIVERSE_SENTINEL: Final[str] = "\x00__asap_out_of_universe__\x00"
 
-# Column layout written to /attrs (must match nber_cols / headers in output.json)
-DE_METADATA_HEADERS_PAIRWISE: Final[list[str]] = ["ensembl_id", "gene_name"] + DE_HEADERS
-DE_METADATA_HEADERS_ALL_MARKERS: Final[list[str]] = [
-    FIND_ALL_MARKERS_GROUP_HEADER,
-    "ensembl_id",
-    "gene_name",
-] + DE_HEADERS_FIND_ALL
+# Column layout written to /attrs, output.tsv / cat_N.tsv, the stdout de_table and output.json (must match nber_cols /
+# headers in output.json):
+#   pairwise:        ensembl_id, gene_name, stable_id, 7 stats
+#   FindAllMarkers:  Compared group, ensembl_id, gene_name, stable_id, 7 stats
+# stable_id is /row_attrs/_StableID of the gene row, the only unique row key: ensembl_id (Accession) repeats for R
+# make.unique copies (Flg, Flg.1) and for every gene missing from the DB ("__unknown"). It follows gene_name so that
+# readers taking the first Ensembl-like header as the gene id (asap_web) still find ensembl_id, and the stats keep
+# following the identity block.
+DE_ID_HEADERS: Final[list[str]] = ["ensembl_id", "gene_name", "stable_id"]
+DE_METADATA_HEADERS_PAIRWISE: Final[list[str]] = DE_ID_HEADERS + DE_HEADERS
+DE_METADATA_HEADERS_ALL_MARKERS: Final[list[str]] = [FIND_ALL_MARKERS_GROUP_HEADER] + DE_ID_HEADERS + DE_HEADERS_FIND_ALL
 
 ## Error handling
 class ErrorJSON(Exception):
@@ -464,10 +468,27 @@ def _fam_table_row_count(
 
 
 ## Output helpers
+def _stable_id_strings(raw: np.ndarray | None, n_genes: int) -> list[str] | None:
+    """
+    /row_attrs/_StableID as one string per gene row, or None when the loom has no usable _StableID.
+    Integers are written without a decimal part so they compare equal to the loom values as text.
+    """
+    if raw is None:
+        return None
+    arr = np.asarray(raw).reshape(-1)
+    if int(arr.shape[0]) != int(n_genes):
+        return None
+    if arr.dtype.kind in ("i", "u"):
+        return [str(int(v)) for v in arr]
+    if arr.dtype.kind == "f":
+        return [str(int(v)) if np.isfinite(v) else "" for v in arr]
+    return [v.strip() for v in LoomHandler._decode_str_array(arr).tolist()]
+
 def write_tsv(
     out_path: str,
     ens_ids: list[str],
     gene_names: list[str],
+    stable_ids: list[str],
     rows: list[tuple],
     table_top_de_per_direction: int | None = None,
 ) -> str:
@@ -492,6 +513,7 @@ def write_tsv(
                 row += [
                     ens_ids[i],
                     gene_names[i],
+                    stable_ids[i],
                     f"{lfc[i]}"   if not np.isnan(lfc[i])   else "NA",
                     f"{pvals[i]}" if not np.isnan(pvals[i]) else "NA",
                     f"{fdr[i]}"   if not np.isnan(fdr[i])   else "NA",
@@ -558,7 +580,7 @@ def build_result_json(
     column_names on the HDF5 node). Uses key "headers" (plural) for Rails finish_run.
     """
     if unique_groups is not None:
-        # FindAllMarkers: 10 columns — compared group, ids, gene name, then seven vs-rest statistics
+        # FindAllMarkers: 11 columns — compared group, ids, gene name, stable_id, then seven vs-rest statistics
         return {
             "metadata": [
                 {
@@ -572,7 +594,7 @@ def build_result_json(
                 }
             ]
         }
-    # Single-marker or two-group: one row per gene after sorting — ensembl_id, gene_name, then DE_HEADERS
+    # Single-marker or two-group: one row per gene after sorting — ensembl_id, gene_name, stable_id, then DE_HEADERS
     return {
         "metadata": [
             {
@@ -589,6 +611,7 @@ def build_result_json(
 def build_metadata_matrix_single(
     ens_ids: list[str],
     gene_names: list[str],
+    stable_ids: list[str],
     lfc: np.ndarray,
     pvals: np.ndarray,
     fdr: np.ndarray,
@@ -604,12 +627,14 @@ def build_metadata_matrix_single(
     sort_idx = _de_table_gene_order_pairwise(lfc, pvals, sub, table_top_de_per_direction)
     ens_ids_s   = [ens_ids[i]   for i in sort_idx]
     gene_names_s = [gene_names[i] for i in sort_idx]
+    stable_ids_s = [stable_ids[i] for i in sort_idx]
     lfc_s   = lfc[sort_idx];   pvals_s = pvals[sort_idx]
     fdr_s   = fdr[sort_idx];   ave_g1_s = ave_g1[sort_idx];  ave_g2_s = ave_g2[sort_idx]
     tau_s   = tau[sort_idx];   spec_s   = specificity[sort_idx]
     data = np.column_stack([
         np.array(ens_ids_s, dtype=object),
         np.array(gene_names_s, dtype=object),
+        np.array(stable_ids_s, dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in lfc_s], dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in pvals_s], dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in fdr_s], dtype=object),
@@ -623,6 +648,7 @@ def build_metadata_matrix_single(
 def build_metadata_matrix_all_markers(
     ens_ids: list[str],
     gene_names: list[str],
+    stable_ids: list[str],
     unique_groups: list[str],
     all_results: dict[str, tuple[np.ndarray, ...]],
     table_top_de_per_direction: int | None = None,
@@ -644,6 +670,7 @@ def build_metadata_matrix_all_markers(
                 str(grp),
                 str(ens_ids[i]),
                 str(gene_names[i]),
+                str(stable_ids[i]),
                 f"{lfc[i]}"   if not np.isnan(lfc[i])   else "NA",
                 f"{pvals[i]}" if not np.isnan(pvals[i]) else "NA",
                 f"{padj[i]}"  if not np.isnan(padj[i])  else "NA",
@@ -1665,6 +1692,10 @@ def run(args: argparse.Namespace) -> None:
         gene_raw = loom.read_vector("/row_attrs/Gene")
         ens_ids    = LoomHandler._decode_str_array(ens_raw).tolist()   if ens_raw  is not None else [f"Gene_{i}" for i in range(n_genes)]
         gene_names = LoomHandler._decode_str_array(gene_raw).tolist()  if gene_raw is not None else [f"Gene_{i}" for i in range(n_genes)]
+        stable_ids = _stable_id_strings(loom.read_vector("/row_attrs/_StableID"), n_genes)
+        if stable_ids is None:
+            data_warnings.append("/row_attrs/_StableID is missing or does not have one value per gene: the stable_id column is left empty.")
+            stable_ids = [""] * n_genes
 
         # Read primary group metadata (always required)
         groups_raw_1 = loom.read_vector(group_dataset_path)
@@ -1895,6 +1926,7 @@ def run(args: argparse.Namespace) -> None:
                         out_tsv,
                         ens_ids,
                         gene_names,
+                        stable_ids,
                         [(None, lfc_g, pvals_g, padj_g, ave_g1_g, ave_g2_g, tau_g, spec_g)],
                         table_top_de_per_direction=table_top_de_per_direction,
                     )
@@ -1907,6 +1939,7 @@ def run(args: argparse.Namespace) -> None:
                     out_tsv,
                     ens_ids,
                     gene_names,
+                    stable_ids,
                     tsv_rows,
                     table_top_de_per_direction=table_top_de_per_direction,
                 )
@@ -1920,6 +1953,7 @@ def run(args: argparse.Namespace) -> None:
             metadata_data, metadata_headers = build_metadata_matrix_all_markers(
                 ens_ids,
                 gene_names,
+                stable_ids,
                 unique_groups,
                 all_results,
                 table_top_de_per_direction=table_top_de_per_direction,
@@ -2062,6 +2096,7 @@ def run(args: argparse.Namespace) -> None:
                 out_tsv,
                 ens_ids,
                 gene_names,
+                stable_ids,
                 [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)],
                 table_top_de_per_direction=table_top_de_per_direction,
             )
@@ -2075,6 +2110,7 @@ def run(args: argparse.Namespace) -> None:
             metadata_data, metadata_headers = build_metadata_matrix_single(
                 ens_ids,
                 gene_names,
+                stable_ids,
                 out_lfc,
                 out_pvals,
                 out_fdr,
@@ -2263,6 +2299,7 @@ def run(args: argparse.Namespace) -> None:
                 out_tsv,
                 ens_ids,
                 gene_names,
+                stable_ids,
                 [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)],
                 table_top_de_per_direction=table_top_de_per_direction,
             )
@@ -2274,6 +2311,7 @@ def run(args: argparse.Namespace) -> None:
             metadata_data, metadata_headers = build_metadata_matrix_single(
                 ens_ids,
                 gene_names,
+                stable_ids,
                 out_lfc,
                 out_pvals,
                 out_fdr,
@@ -2324,6 +2362,7 @@ def run(args: argparse.Namespace) -> None:
             md, mh = build_metadata_matrix_all_markers(
                 ens_ids,
                 gene_names,
+                stable_ids,
                 unique_groups,
                 all_results,
                 table_top_de_per_direction=table_top_de_per_direction,
@@ -2332,6 +2371,7 @@ def run(args: argparse.Namespace) -> None:
             md, mh = build_metadata_matrix_single(
                 ens_ids,
                 gene_names,
+                stable_ids,
                 out_lfc,
                 out_pvals,
                 out_fdr,
@@ -2465,6 +2505,14 @@ Options:
                              value (default 10000). With --preview-cell-fraction 1, all cells are kept per stratum
                              then total cells are capped to this many by a uniform subsample.
   --preview-seed             RNG seed for preview subsampling (default 42).
+
+Output columns (TSV, /attrs matrix, de_table and output.json headers)
+──────────────
+  Pairwise:        ensembl_id, gene_name, stable_id, log Fold-Change, p-value, FDR, Avg. Exp. Group 1,
+                   Avg. Exp. Group 2, Tau, Specificity
+  FindAllMarkers:  Compared group, then the same columns (averages: tested group / other cells).
+  stable_id is /row_attrs/_StableID of the gene row: use it, not ensembl_id, to find the row in the loom
+  (ensembl_id repeats for R make.unique copies and is "__unknown" for genes missing from the database).
 
 Specificity columns
 ───────────────────

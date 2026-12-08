@@ -45,7 +45,7 @@ BATCH_SUPPORT:      Final[set] = {"deseq2"}
 DE_HEADERS: Final[list] = ["log Fold-Change", "p-value", "FDR", "Avg. Exp. Group 1", "Avg. Exp. Group 2", "Tau", "Specificity"]
 DE_NB_COLS: Final[int] = len(DE_HEADERS)  # Number of DE statistic columns per comparison
 
-# FindAllMarkers (each group vs. rest): 10 columns — tested group label, ids, gene name, then seven stats
+# FindAllMarkers (each group vs. rest): 11 columns — tested group label, ids, gene name, stable_id, then seven stats
 FIND_ALL_MARKERS_GROUP_HEADER: Final[str] = "Compared group"
 DE_HEADERS_FIND_ALL: Final[list[str]] = [
     "log Fold-Change",
@@ -66,13 +66,16 @@ DETECTION_THRESHOLD: Final[float] = 0.0
 # two compared cell sets only ("comparison").
 TAU_SCOPES: Final[tuple] = ("all-groups", "comparison")
 
-# Column layout written to /attrs (must match nber_cols / headers in output.json)
-DE_METADATA_HEADERS_PAIRWISE: Final[list[str]] = ["ensembl_id", "gene_name"] + DE_HEADERS
-DE_METADATA_HEADERS_ALL_MARKERS: Final[list[str]] = [
-    FIND_ALL_MARKERS_GROUP_HEADER,
-    "ensembl_id",
-    "gene_name",
-] + DE_HEADERS_FIND_ALL
+# Column layout written to /attrs, output.tsv / cat_N.tsv and output.json (must match nber_cols / headers in output.json):
+#   pairwise:        ensembl_id, gene_name, stable_id, 7 stats
+#   FindAllMarkers:  Compared group, ensembl_id, gene_name, stable_id, 7 stats
+# stable_id is /row_attrs/_StableID of the gene row, the only unique row key: ensembl_id (Accession) repeats for R
+# make.unique copies (Flg, Flg.1) and for every gene missing from the DB ("__unknown"). It follows gene_name so that
+# readers taking the first Ensembl-like header as the gene id (asap_web) still find ensembl_id, and the stats keep
+# following the identity block.
+DE_ID_HEADERS: Final[list[str]] = ["ensembl_id", "gene_name", "stable_id"]
+DE_METADATA_HEADERS_PAIRWISE: Final[list[str]] = DE_ID_HEADERS + DE_HEADERS
+DE_METADATA_HEADERS_ALL_MARKERS: Final[list[str]] = [FIND_ALL_MARKERS_GROUP_HEADER] + DE_ID_HEADERS + DE_HEADERS_FIND_ALL
 
 ## Error handling
 class ErrorJSON(Exception):
@@ -291,7 +294,23 @@ class LoomHandler:
         f.create_dataset(dataset_path, data=data, dtype=dtype, compression="gzip", compression_opts=4)
 
 ## Output helpers
-def write_tsv(out_path: str, ens_ids: list[str], gene_names: list[str], rows: list[tuple]) -> str:
+def _stable_id_strings(raw: np.ndarray | None, n_genes: int) -> list[str] | None:
+    """
+    /row_attrs/_StableID as one string per gene row, or None when the loom has no usable _StableID.
+    Integers are written without a decimal part so they compare equal to the loom values as text.
+    """
+    if raw is None:
+        return None
+    arr = np.asarray(raw).reshape(-1)
+    if int(arr.shape[0]) != int(n_genes):
+        return None
+    if arr.dtype.kind in ("i", "u"):
+        return [str(int(v)) for v in arr]
+    if arr.dtype.kind == "f":
+        return [str(int(v)) if np.isfinite(v) else "" for v in arr]
+    return [v.strip() for v in LoomHandler._decode_str_array(arr).tolist()]
+
+def write_tsv(out_path: str, ens_ids: list[str], gene_names: list[str], stable_ids: list[str], rows: list[tuple]) -> str:
     """
     Write DE results to a TSV file.
     rows is a list of (group_label | None, lfc, pvals, fdr, ave_g1, ave_g2, tau, specificity).
@@ -312,6 +331,7 @@ def write_tsv(out_path: str, ens_ids: list[str], gene_names: list[str], rows: li
                 row += [
                     ens_ids[i],
                     gene_names[i],
+                    stable_ids[i],
                     f"{lfc[i]}"   if not np.isnan(lfc[i])   else "NA",
                     f"{pvals[i]}" if not np.isnan(pvals[i]) else "NA",
                     f"{fdr[i]}"   if not np.isnan(fdr[i])   else "NA",
@@ -368,7 +388,7 @@ def build_result_json(
     column_names on the HDF5 node). Uses key "headers" (plural) for Rails finish_run.
     """
     if unique_groups is not None:
-        # FindAllMarkers: 10 columns — compared group, ids, gene name, then seven vs-rest statistics
+        # FindAllMarkers: 11 columns — compared group, ids, gene name, stable_id, then seven vs-rest statistics
         return {
             "metadata": [
                 {
@@ -382,7 +402,7 @@ def build_result_json(
                 }
             ]
         }
-    # Single-marker or two-group: one row per gene after sorting — ensembl_id, gene_name, then DE_HEADERS
+    # Single-marker or two-group: one row per gene after sorting — ensembl_id, gene_name, stable_id, then DE_HEADERS
     return {
         "metadata": [
             {
@@ -396,19 +416,21 @@ def build_result_json(
         ]
     }
 
-def build_metadata_matrix_single(ens_ids: list[str], gene_names: list[str], lfc: np.ndarray, pvals: np.ndarray, fdr: np.ndarray, ave_g1: np.ndarray, ave_g2: np.ndarray, tau: np.ndarray, specificity: np.ndarray) -> tuple[np.ndarray, list[str]]:
+def build_metadata_matrix_single(ens_ids: list[str], gene_names: list[str], stable_ids: list[str], lfc: np.ndarray, pvals: np.ndarray, fdr: np.ndarray, ave_g1: np.ndarray, ave_g2: np.ndarray, tau: np.ndarray, specificity: np.ndarray) -> tuple[np.ndarray, list[str]]:
     headers = list(DE_METADATA_HEADERS_PAIRWISE)
     # Sort: ascending p-value (NaN last), secondary: descending lfc
     pvals_for_sort = np.where(np.isnan(pvals), np.inf, pvals)
     sort_idx = np.lexsort((-lfc, pvals_for_sort))
     ens_ids_s   = [ens_ids[i]   for i in sort_idx]
     gene_names_s = [gene_names[i] for i in sort_idx]
+    stable_ids_s = [stable_ids[i] for i in sort_idx]
     lfc_s   = lfc[sort_idx];   pvals_s = pvals[sort_idx]
     fdr_s   = fdr[sort_idx];   ave_g1_s = ave_g1[sort_idx];  ave_g2_s = ave_g2[sort_idx]
     tau_s   = tau[sort_idx];   spec_s   = specificity[sort_idx]
     data = np.column_stack([
         np.array(ens_ids_s, dtype=object),
         np.array(gene_names_s, dtype=object),
+        np.array(stable_ids_s, dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in lfc_s], dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in pvals_s], dtype=object),
         np.array([f"{v}" if not np.isnan(v) else "NA" for v in fdr_s], dtype=object),
@@ -419,7 +441,7 @@ def build_metadata_matrix_single(ens_ids: list[str], gene_names: list[str], lfc:
     ])
     return data, headers
 
-def build_metadata_matrix_all_markers(ens_ids: list[str], gene_names: list[str], unique_groups: list[str], all_results: dict[str, tuple[np.ndarray, ...]]) -> tuple[np.ndarray, list[str]]:
+def build_metadata_matrix_all_markers(ens_ids: list[str], gene_names: list[str], stable_ids: list[str], unique_groups: list[str], all_results: dict[str, tuple[np.ndarray, ...]]) -> tuple[np.ndarray, list[str]]:
     """
     Builds the metadata matrix for FindAllMarkers in the same tall format as the TSV:
     one row per gene per group, sorted by ascending p-value then descending lfc,
@@ -436,6 +458,7 @@ def build_metadata_matrix_all_markers(ens_ids: list[str], gene_names: list[str],
                 str(grp),
                 str(ens_ids[i]),
                 str(gene_names[i]),
+                str(stable_ids[i]),
                 f"{lfc[i]}"   if not np.isnan(lfc[i])   else "NA",
                 f"{pvals[i]}" if not np.isnan(pvals[i]) else "NA",
                 f"{padj[i]}"  if not np.isnan(padj[i])  else "NA",
@@ -1007,6 +1030,10 @@ def run(args: argparse.Namespace) -> None:
         gene_raw = loom.read_vector("/row_attrs/Gene")
         ens_ids    = LoomHandler._decode_str_array(ens_raw).tolist()   if ens_raw  is not None else [f"Gene_{i}" for i in range(n_genes)]
         gene_names = LoomHandler._decode_str_array(gene_raw).tolist()  if gene_raw is not None else [f"Gene_{i}" for i in range(n_genes)]
+        stable_ids = _stable_id_strings(loom.read_vector("/row_attrs/_StableID"), n_genes)
+        if stable_ids is None:
+            data_warnings.append("/row_attrs/_StableID is missing or does not have one value per gene: the stable_id column is left empty.")
+            stable_ids = [""] * n_genes
 
         # Read primary group metadata (always required)
         groups_raw_1 = loom.read_vector(group_dataset_path)
@@ -1172,13 +1199,13 @@ def run(args: argparse.Namespace) -> None:
                             "Cannot determine output file index for cat_N.tsv."
                         )
                     out_tsv = os.path.join(output_dir, f"cat_{grp_idx}.tsv")
-                    write_tsv(out_tsv, ens_ids, gene_names, [(None, lfc_g, pvals_g, padj_g, ave_g1_g, ave_g2_g, tau_g, spec_g)])
+                    write_tsv(out_tsv, ens_ids, gene_names, stable_ids, [(None, lfc_g, pvals_g, padj_g, ave_g1_g, ave_g2_g, tau_g, spec_g)])
                     split_tsv_paths.append(out_tsv)
             else:
                 # (grp, lfc, pvals, fdr, ave_g1, ave_g2, tau, specificity)
                 tsv_rows = [(grp, all_results[grp][2], all_results[grp][0], all_results[grp][1], all_results[grp][3], all_results[grp][4], all_results[grp][5], all_results[grp][6]) for grp in unique_groups]
                 out_tsv = os.path.join(output_dir, "output.tsv")
-                tsv_path = write_tsv(out_tsv, ens_ids, gene_names, tsv_rows)
+                tsv_path = write_tsv(out_tsv, ens_ids, gene_names, stable_ids, tsv_rows)
 
         # Volcano plot — not supported in FindAllMarkers mode (no single pairwise comparison to plot)
         if write_volcano_output:
@@ -1186,7 +1213,7 @@ def run(args: argparse.Namespace) -> None:
 
         # Metadata output
         if write_metadata_output:
-            metadata_data, metadata_headers = build_metadata_matrix_all_markers(ens_ids, gene_names, unique_groups, all_results)
+            metadata_data, metadata_headers = build_metadata_matrix_all_markers(ens_ids, gene_names, stable_ids, unique_groups, all_results)
             metadata_path = write_metadata_dataset(str(input_path), args.write_metadata, metadata_data, metadata_headers)
 
         # JSON metadata
@@ -1248,7 +1275,7 @@ def run(args: argparse.Namespace) -> None:
         # TSV — no extra "group" column
         if write_tsv_output:
             out_tsv = os.path.join(output_dir, "output.tsv")
-            tsv_path = write_tsv(out_tsv, ens_ids, gene_names, [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)])
+            tsv_path = write_tsv(out_tsv, ens_ids, gene_names, stable_ids, [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)])
 
         # VOLCANO plot - write as JSON
         if write_volcano_output:
@@ -1256,7 +1283,7 @@ def run(args: argparse.Namespace) -> None:
 
         # Metadata output
         if write_metadata_output:
-            metadata_data, metadata_headers = build_metadata_matrix_single(ens_ids, gene_names, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)
+            metadata_data, metadata_headers = build_metadata_matrix_single(ens_ids, gene_names, stable_ids, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)
             metadata_path = write_metadata_dataset(str(input_path), args.write_metadata, metadata_data, metadata_headers)
 
         # JSON for output JSON file
@@ -1336,13 +1363,13 @@ def run(args: argparse.Namespace) -> None:
 
         if write_tsv_output:
             out_tsv = os.path.join(output_dir, "output.tsv")
-            tsv_path = write_tsv(out_tsv, ens_ids, gene_names, [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)])
+            tsv_path = write_tsv(out_tsv, ens_ids, gene_names, stable_ids, [(None, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)])
 
         if write_volcano_output:
             volcano_path = write_volcano_json(out_lfc, out_pvals, gene_names, ens_ids, output_dir)
 
         if write_metadata_output:
-            metadata_data, metadata_headers = build_metadata_matrix_single(ens_ids, gene_names, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)
+            metadata_data, metadata_headers = build_metadata_matrix_single(ens_ids, gene_names, stable_ids, out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec)
             metadata_path = write_metadata_dataset(str(input_path), args.write_metadata, metadata_data, metadata_headers)
 
         result = build_result_json(args.write_metadata if write_metadata_output else None, n_genes)
@@ -1458,6 +1485,14 @@ Options:
                              per category (N = 1-based index in sorted unique categories from the loom).
   --tau-scope                all-groups (default) | comparison. Which cell sets tau spans (see below).
   --help                     Show this help message and exit.
+
+Output columns (TSV, /attrs matrix and output.json headers)
+──────────────
+  Pairwise:        ensembl_id, gene_name, stable_id, log Fold-Change, p-value, FDR, Avg. Exp. Group 1,
+                   Avg. Exp. Group 2, Tau, Specificity
+  FindAllMarkers:  Compared group, then the same columns (averages: tested group / other cells).
+  stable_id is /row_attrs/_StableID of the gene row: use it, not ensembl_id, to find the row in the loom
+  (ensembl_id repeats for R make.unique copies and is "__unknown" for genes missing from the database).
 
 Specificity columns
 ───────────────────

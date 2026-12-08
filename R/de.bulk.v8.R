@@ -70,12 +70,14 @@ Options:
   --help        Show this message and exit.
 
 Output stored in LOOM (/attrs/):
-  A (n_genes × 7) string matrix at --output_meta. Identical content to output.tsv.
-  Column order: ensembl_id, gene_name, log Fold-Change, p-value, FDR, Avg. Exp. Group 1, Avg. Exp. Group 2
+  A (n_genes × 8) string matrix at --output_meta. Identical content to output.tsv.
+  Column order: ensembl_id, gene_name, stable_id, log Fold-Change, p-value, FDR, Avg. Exp. Group 1, Avg. Exp. Group 2
   NaN values stored as \"NA\". Sorted: ascending p-value, then descending log Fold-Change.
+  stable_id is /row_attrs/_StableID of the gene row: use it, not ensembl_id, to find the row in the LOOM
+  (ensembl_id repeats for R make.unique copies and is \"__unknown\" for genes missing from the database).
 
 Output files (written to output folder):
-  output.tsv        ensembl_id, gene_name, log Fold-Change, p-value, FDR, Avg. Exp. Group 1, Avg. Exp. Group 2
+  output.tsv        ensembl_id, gene_name, stable_id, log Fold-Change, p-value, FDR, Avg. Exp. Group 1, Avg. Exp. Group 2
                     Sorted: ascending p-value (NA last), then descending log Fold-Change
   output.plot.json  Plotly volcano plot (interactive JSON)
 
@@ -114,7 +116,10 @@ OUTPUT_JSON_NAME <- "output.json"
 OUTPUT_TSV_NAME  <- "output.tsv"
 OUTPUT_PLOT_NAME <- "output.plot.json"
 
-LOOM_COLUMNS <- c("ensembl_id", "gene_name", "log Fold-Change", "p-value", "FDR", "Avg. Exp. Group 1", "Avg. Exp. Group 2")
+# stable_id (/row_attrs/_StableID) is the only unique row key: ensembl_id repeats for R make.unique copies (Flg, Flg.1) and for
+# every gene missing from the DB ("__unknown"). It follows gene_name so that readers taking the first Ensembl-like header as
+# the gene id (asap_web) still find ensembl_id, and the statistics keep following the identity block.
+LOOM_COLUMNS <- c("ensembl_id", "gene_name", "stable_id", "log Fold-Change", "p-value", "FDR", "Avg. Exp. Group 1", "Avg. Exp. Group 2")
 
 SAMPLE_ID_CANDIDATES <- c("col_attrs/SampleID", "col_attrs/sample_id", "col_attrs/Sample", "col_attrs/sample", "col_attrs/CellID", "col_attrs/cell_id", "col_attrs/barcode", "col_attrs/obs_names")
 
@@ -205,6 +210,9 @@ read_string_dataset <- function(h5, candidates, expected_len) {
   NULL
 }
 
+# _StableID as text; integers stored as double would otherwise print as "1e+05" and no longer match the loom value
+stable_id_text <- function(x) if (is.double(x)) sprintf("%.0f", x) else as.character(x)
+
 warn_env <- new.env(parent = emptyenv())
 warn_env$w <- character(0)
 capture_warnings <- function(expr) withCallingHandlers(expr, warning = function(w) { warn_env$w <- c(warn_env$w, conditionMessage(w)); invokeRestart("muffleWarning") })
@@ -222,7 +230,7 @@ n_genes   <- as.integer(h5_dims[2])
 matrix_gxc <- t(h5_in[[src_path]][,])   # [,] reads (n_samples × n_genes); t() gives (n_genes × n_samples)
 
 if (!h5_in$exists("row_attrs/_StableID")) ErrorJSON("row_attrs/_StableID not found. Was the file created with parse_v8.py?")
-gene_ids         <- as.character(h5_in[["row_attrs/_StableID"]][])
+gene_ids         <- stable_id_text(h5_in[["row_attrs/_StableID"]][])
 gene_accessions  <- if (h5_in$exists("row_attrs/Accession"))  as.character(h5_in[["row_attrs/Accession"]][])  else rep(NA_character_, n_genes)
 gene_names       <- if (h5_in$exists("row_attrs/Gene"))       as.character(h5_in[["row_attrs/Gene"]][])       else rep(NA_character_, n_genes)
 
@@ -392,16 +400,17 @@ fmt_num <- function(x) ifelse(is.na(x), "NA", as.character(x))  # matches Python
 attrs_matrix <- cbind(
   gene_accessions[sort_idx],
   gene_names[sort_idx],
+  gene_ids[sort_idx],
   fmt_num(log2fc_full[sort_idx]),
   fmt_num(pval_full[sort_idx]),
   fmt_num(padj_full[sort_idx]),
   as.character(avg_test_full[sort_idx]),
   as.character(avg_ref_full[sort_idx])
-)  # (n_genes × 7) character matrix
+)  # (n_genes × 8) character matrix
 
 ## ── Write DEA results as a string matrix in LOOM (/attrs/) ───────────────────
-# Python stores (n_genes × 7) in HDF5; hdf5r reverses dims on write, so we
-# write t(attrs_matrix) = (7 × n_genes) → hdf5r → HDF5 (n_genes × 7) ✓
+# Python stores (n_genes × n_cols) in HDF5; hdf5r reverses dims on write, so we
+# write t(attrs_matrix) = (8 × n_genes) → hdf5r → HDF5 (n_genes × 8) ✓
 
 out_path_h5 <- sub("^/", "", args$output_meta)
 h5_loom  <- tryCatch(h5_open_wait(input_path, mode = "a"), error = function(e) ErrorJSON(paste0("Could not open '", args$file, "' in append mode: ", conditionMessage(e))))
