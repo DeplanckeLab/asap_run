@@ -3764,8 +3764,10 @@ class MapGene:
         return out
 
     @staticmethod
-    def _identifier_variants(value: str) -> list[str]:
-        """Generate robust lookup keys for Ensembl/RefSeq/NCBI/Entrez aliases."""
+    def _identifier_variants(value: str, strip_version: bool = True) -> list[str]:
+        """Generate robust lookup keys for Ensembl/RefSeq/NCBI/Entrez aliases.
+
+        strip_version=False keeps a trailing ".N" (parse_gene tries the exact identifier before its base)."""
         if value is None:
             return []
         raw = str(value).strip()
@@ -3782,7 +3784,10 @@ class MapGene:
                 return
             x_up = x.upper()
             compact = re.sub(r"\s+", "", x_up)
-            for y in (x_up, compact, MapGene._VERSION_PATTERN.sub("", x_up), MapGene._VERSION_PATTERN.sub("", compact)):
+            forms = (x_up, compact)
+            if strip_version:
+                forms += (MapGene._VERSION_PATTERN.sub("", x_up), MapGene._VERSION_PATTERN.sub("", compact))
+            for y in forms:
                 if y and y not in variants:
                     variants.append(y)
 
@@ -3804,7 +3809,8 @@ class MapGene:
             tails.append(compact)
 
         for tail in tails:
-            tail = MapGene._VERSION_PATTERN.sub("", tail)
+            if strip_version:
+                tail = MapGene._VERSION_PATTERN.sub("", tail)
             add(tail)
             if tail.isdigit():
                 for prefix in ("NCBIGENE", "NCBIGENE:", "GENEID", "GENEID:", "ENTREZGENE", "ENTREZGENE:", "ENTREZ", "ENTREZ:"):
@@ -4026,7 +4032,7 @@ class MapGene:
         if query:
             q_up = str(query).strip().upper()
             q_nover = self._VERSION_PATTERN.sub("", q_up)
-            identifier_variants = self._identifier_variants(q_up)
+            identifier_variants = self._identifier_variants(q_up, strip_version=False)
 
             lookup_plan = [
                 # Ensembl IDs first, including version-stripped forms.
@@ -4037,6 +4043,17 @@ class MapGene:
                 ("alt_name", self.alt_db, identifier_variants),
                 ("obsolete_alt_name", self.obsolete_db, identifier_variants),
             ]
+            if q_nover != q_up:
+                # Nothing matched the identifier as written: a trailing ".N" is a version (NM_010306.4) or R's
+                # make.unique copy of a symbol (Flg.1, Flg.2 = more "Flg" rows). Resolve it like its base, name first:
+                # stripping it only in the alias lookups mapped Flg.1 to Fgfr1 (FLG is an old alias of Fgfr1) and
+                # Rp1.1 to Stk19, while the "Flg" and "Rp1" rows matched their own genes.
+                base_variants = self._identifier_variants(q_nover)
+                lookup_plan += [
+                    ("name", self.gene_db, [q_nover]),
+                    ("alt_name", self.alt_db, base_variants),
+                    ("obsolete_alt_name", self.obsolete_db, base_variants),
+                ]
 
             for source, index_db, variants in lookup_plan:
                 db_hit = self._lookup_index(index_db, variants)
