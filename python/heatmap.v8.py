@@ -18,7 +18,7 @@ from typing import Any, Optional
 # ASAP v8 Heatmap compute step.
 #
 # Reads a genes x cells expression matrix from a LOOM file, subsets to a gene
-# set (matched by symbol/accession) and a cell selection (categorical metadata),
+# set (matched by stable id, accession or symbol; see _matched_gene_rows) and a cell selection (categorical metadata),
 # applies a value transform, computes seeded hierarchical clustering on both
 # axes, and writes:
 #   - heatmap_matrix.bin  : Float32 row-major (rows x cols), ordered by leaves
@@ -36,6 +36,7 @@ _CELL_ID_PATH = "/col_attrs/CellID"
 _GENE_ID_PATH = "/row_attrs/_StableID"
 _GENE_NAME_PATH = "/row_attrs/Gene"
 _GENE_ACCESSION_PATH = "/row_attrs/Accession"
+_GENE_ORIGINAL_PATH = "/row_attrs/Original_Gene"
 
 sys.setrecursionlimit(1000000)
 
@@ -98,36 +99,98 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600):
             elapsed += 1
 
 
-def _matched_gene_rows(gene_identifiers, symbols, accessions):
-    by_symbol = {}
+_UNKNOWN_ACCESSION = "__unknown"
+
+
+def _text_key(v) -> str:
+    return "" if v is None else str(v).strip().lower()
+
+
+def _stable_key(v) -> str:
+    """_StableID as a comparable string: the loom stores integers, a config may send "12", 12 or 12.0."""
+    s = "" if v is None else str(v).strip()
+    try:
+        f = float(s)
+    except ValueError:
+        return s
+    return str(int(f)) if f.is_integer() else s
+
+
+def _matched_gene_rows(gene_identifiers, symbols, accessions, original_genes=None, stable_ids=None):
+    """Loom rows of the requested genes, and the number of requested genes found nowhere.
+
+    Accession is not unique in a project loom: R copies (Flg, Flg.1, Flg.2) and a symbol with its alias share
+    one Ensembl ID, and every gene missing from the DB has Accession "__unknown". So a stable_id picks its one
+    row; an Ensembl ID picks every row with that Accession ("__unknown" or blank never matches); a symbol picks
+    every row whose Gene or Original_Gene equals it. Rows are deduplicated by index only.
+    """
+    n = len(symbols)
+    original_genes = original_genes if original_genes is not None else [""] * n
+    stable_ids = stable_ids if stable_ids is not None else []
+
+    by_stable = {}
+    for i, s in enumerate(stable_ids):
+        key = _stable_key(s)
+        if key and key not in by_stable:
+            by_stable[key] = i
     by_accession = {}
-    for i, s in enumerate(symbols):
-        key = str(s).strip().lower()
-        if key and key not in by_symbol:
-            by_symbol[key] = i
     for i, a in enumerate(accessions):
-        key = str(a).strip().lower()
-        if key and key not in by_accession:
-            by_accession[key] = i
+        key = _text_key(a)
+        if key and key != _UNKNOWN_ACCESSION:
+            by_accession.setdefault(key, []).append(i)
+    by_symbol = {}
+    for i in range(n):
+        for name in (symbols[i], original_genes[i]):
+            key = _text_key(name)
+            if key:
+                rows_for_key = by_symbol.setdefault(key, [])
+                if not rows_for_key or rows_for_key[-1] != i:
+                    rows_for_key.append(i)
 
     rows = []
     seen = set()
     missing = 0
     for g in gene_identifiers:
-        ens = str(g.get("ensembl_id", "")).strip().lower()
-        sym = str(g.get("symbol", "")).strip().lower()
-        idx = None
-        if ens and ens in by_accession:
-            idx = by_accession[ens]
+        sid = _stable_key(g.get("stable_id"))
+        ens = _text_key(g.get("ensembl_id"))
+        sym = _text_key(g.get("symbol"))
+        matched = []
+        if sid and sid in by_stable:
+            matched = [by_stable[sid]]
+        elif ens and ens != _UNKNOWN_ACCESSION and ens in by_accession:
+            matched = by_accession[ens]
         elif sym and sym in by_symbol:
-            idx = by_symbol[sym]
-        if idx is None:
+            matched = by_symbol[sym]
+        if not matched:
             missing += 1
             continue
-        if idx not in seen:
-            seen.add(idx)
-            rows.append(idx)
+        for idx in matched:
+            if idx not in seen:
+                seen.add(idx)
+                rows.append(idx)
     return rows, missing
+
+
+def _row_labels(gene_rows, symbols, original_genes, gene_ids):
+    """Display labels for the plotted rows, distinct where Gene repeats (R copies, a symbol and its alias).
+
+    A row is labelled by its Gene; rows sharing a Gene are labelled by their Original_Gene (Flg, Flg.1, Flg.2),
+    and any label still repeated gets its _StableID appended.
+    """
+    labels = [str(symbols[i]) if str(symbols[i]).strip() else str(gene_ids[i]) for i in gene_rows]
+    counts = {}
+    for lab in labels:
+        counts[lab.lower()] = counts.get(lab.lower(), 0) + 1
+    for k, i in enumerate(gene_rows):
+        if counts[labels[k].lower()] > 1:
+            labels[k] = str(original_genes[i]).strip() or labels[k]
+    counts = {}
+    for lab in labels:
+        counts[lab.lower()] = counts.get(lab.lower(), 0) + 1
+    for k, i in enumerate(gene_rows):
+        if counts[labels[k].lower()] > 1:
+            labels[k] = f"{labels[k]} [{gene_ids[i]}]"
+    return labels
 
 
 def _infer_track_type(values):
@@ -258,12 +321,13 @@ def run(args):
         cell_ids = _read_string_dataset(f_in, _CELL_ID_PATH)
         symbols = _read_vector(f_in, _GENE_NAME_PATH) or gene_ids
         accessions = _read_vector(f_in, _GENE_ACCESSION_PATH) or [""] * len(gene_ids)
+        original_genes = _read_vector(f_in, _GENE_ORIGINAL_PATH) or [""] * len(gene_ids)
 
         n_genes = len(gene_ids)
         n_cells = len(cell_ids)
         genes_first = int(node.shape[0]) == n_genes
 
-        gene_rows, missing = _matched_gene_rows(gene_identifiers, symbols, accessions)
+        gene_rows, missing = _matched_gene_rows(gene_identifiers, symbols, accessions, original_genes, gene_ids)
         if missing:
             warnings.append(f"{missing} of {len(gene_identifiers)} genes were not found in the dataset.")
         if not gene_rows:
@@ -312,7 +376,13 @@ def run(args):
             col_labels = [cell_ids[i] for i in sel]
             column_units = [[i] for i in sel]
 
-        row_labels = [symbols[i] if str(symbols[i]).strip() else gene_ids[i] for i in gene_rows]
+        row_labels = _row_labels(gene_rows, symbols, original_genes, gene_ids)
+        # Labels are not unique row identifiers: Rails aligns gene annotation tracks on _StableID, and the viewer
+        # matches gene set members on Gene / Original_Gene / Accession like this script does.
+        row_stable_ids = [int(k) if k.lstrip("-").isdigit() else k for k in (_stable_key(gene_ids[i]) for i in gene_rows)]
+        row_genes = [str(symbols[i]) for i in gene_rows]
+        row_original_genes = [str(original_genes[i]) for i in gene_rows]
+        row_accessions = [str(accessions[i]) for i in gene_rows]
 
     # Value transform (genes x cols).
     M = cols_matrix.astype(np.float64)
@@ -341,6 +411,10 @@ def run(args):
 
     M = M[np.ix_(row_order, col_order)]
     row_labels = [row_labels[i] for i in row_order]
+    row_stable_ids = [row_stable_ids[i] for i in row_order]
+    row_genes = [row_genes[i] for i in row_order]
+    row_original_genes = [row_original_genes[i] for i in row_order]
+    row_accessions = [row_accessions[i] for i in row_order]
     col_labels = [col_labels[i] for i in col_order]
     col_cell_indices = None
     if column_mode == "group":
@@ -377,6 +451,10 @@ def run(args):
         "value_transform": value_transform,
         "column_mode": column_mode,
         "row_labels": row_labels,
+        "row_stable_ids": row_stable_ids,
+        "row_genes": row_genes,
+        "row_original_genes": row_original_genes,
+        "row_accessions": row_accessions,
         "col_labels": col_labels,
         "row_tree": row_tree,
         "col_tree": col_tree,
