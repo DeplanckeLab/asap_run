@@ -779,46 +779,65 @@ public class LoomFile
 		return res;
 	}
 	
+	/**
+	 * One loom row per requested name (case-insensitive), -1 when the name names no row or several.
+	 * The callers (ExtractRow, GetGeneStats) print one result per name, so a name cannot expand to several rows.
+	 * Accession and Gene are not unique: the R make.unique copies Flg, Flg.1, Flg.2 share Flg's Accession and
+	 * the Gene "Flg", and every gene missing from the DB has Accession "__unknown". So a name picks, in order:
+	 *   1. the row whose Original_Gene (identifier in the uploaded file) is the name, if only one row has it;
+	 *   2. else the row whose Accession is the name, if only one ("__unknown" never matches);
+	 *   3. else the row whose Gene is the name, if only one.
+	 * "Flg" gives the Flg row and "Flg.1" its copy; Flg's Ensembl ID, shared by the three rows, gives -1
+	 * (null in the output) rather than an arbitrary copy. Use stable ids to address a row exactly.
+	 */
 	public long[] getGeneIndexes(String[] names)
 	{
-		int found = 0;
 		if(this.handle == null) new ErrorJSON("Please open the Loom file first");
-		HashMap<String, Long> tmp = new HashMap<>();
-		for(String s:names) tmp.put(s.toUpperCase(), -1l);
-		if(this.handle.object().isDataSet("/row_attrs/Gene"))
-		{
-			StringArray64 genes = this.readStringArray("/row_attrs/Gene");
-			for(long i = 0; i < genes.size(); i++) 
-			{
-				String g = genes.get(i).toUpperCase();
-				if(tmp.containsKey(g)) 
-				{
-					tmp.put(g, i);
-					found++;
-					if(found == names.length) break;
-				}
-			}
-		}
-		if(this.handle.object().isDataSet("/row_attrs/Accession") && found != names.length)
-		{
-			StringArray64 genes = this.readStringArray("/row_attrs/Accession");
-			for(long i = 0; i < genes.size(); i++) 
-			{
-				String g = genes.get(i).toUpperCase();
-				if(tmp.containsKey(g)) 
-				{
-					tmp.put(g, i);
-					found++;
-					if(found == names.length) break;
-				}
-			}
-		}
+		HashSet<String> wanted = new HashSet<>();
+		for(String s:names) wanted.add(s.toUpperCase());
+		wanted.remove("__UNKNOWN");
+		HashMap<String, ArrayList<Long>> byOriginal = rowsByValue("/row_attrs/Original_Gene", wanted);
+		HashMap<String, ArrayList<Long>> byAccession = rowsByValue("/row_attrs/Accession", wanted);
+		HashMap<String, ArrayList<Long>> byGene = rowsByValue("/row_attrs/Gene", wanted);
 		// We do not store the Alt Names in the Loom file
+		List<HashMap<String, ArrayList<Long>>> lookups = new ArrayList<>();
+		lookups.add(byOriginal);
+		lookups.add(byAccession);
+		lookups.add(byGene);
 		
-		// Prepare output res
 		long[] res = new long[names.length];
-		for (int i = 0; i < names.length; i++) res[i] = tmp.get(names[i].toUpperCase());
-		
+		for (int i = 0; i < names.length; i++)
+		{
+			String key = names[i].toUpperCase();
+			res[i] = -1;
+			if(!wanted.contains(key)) continue;
+			for(HashMap<String, ArrayList<Long>> rowsBy:lookups)
+			{
+				ArrayList<Long> rows = rowsBy.get(key);
+				if(rows == null) continue;
+				if(rows.size() == 1) res[i] = rows.get(0);
+				break; // Found under this attribute: several rows are ambiguous, do not fall back to a broader one
+			}
+		}
+		return res;
+	}
+
+	/** Rows (in loom order) holding each wanted value (upper case) of a string row attribute; empty if absent. */
+	private HashMap<String, ArrayList<Long>> rowsByValue(String path, HashSet<String> wanted)
+	{
+		HashMap<String, ArrayList<Long>> res = new HashMap<>();
+		if(!this.handle.object().isDataSet(path)) return res;
+		StringArray64 values = this.readStringArray(path);
+		for(long i = 0; i < values.size(); i++)
+		{
+			String v = values.get(i);
+			if(v == null) continue;
+			v = v.toUpperCase();
+			if(!wanted.contains(v)) continue;
+			ArrayList<Long> rows = res.get(v);
+			if(rows == null) { rows = new ArrayList<>(); res.put(v, rows); }
+			rows.add(i);
+		}
 		return res;
 	}
 	
