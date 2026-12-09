@@ -2808,6 +2808,31 @@ class LoomFile:
 
         return m
 
+    @staticmethod
+    def repeated_accession_warning(ens_ids: list[str], original_names: list[str], max_listed: int = 5) -> str | None:
+        """
+        Warning text when several rows map to one Ensembl ID, else None. Accession is not unique by design (R
+        make.unique copies such as Flg.1 map to Flg, a symbol and its alias map to one gene), but users should
+        know their file has such rows. "__unknown" (genes not found) is left out: the not-found warning covers it.
+        """
+        rows_by_id: dict[str, list[int]] = {}
+        for i, eid in enumerate(ens_ids):
+            if eid and eid != "__unknown":
+                rows_by_id.setdefault(eid, []).append(i)
+        repeated = [(eid, rows) for eid, rows in rows_by_id.items() if len(rows) > 1]
+        if not repeated:
+            return None
+        n_rows = sum(len(rows) for _, rows in repeated)
+        examples = []
+        for eid, rows in repeated[:max_listed]:
+            names = [str(original_names[i]) for i in rows[:3]] + (["..."] if len(rows) > 3 else [])
+            examples.append(f"{eid} ({', '.join(names)})")
+        more = f", and {len(repeated) - max_listed} more" if len(repeated) > max_listed else ""
+        return (f"{len(repeated)} Ensembl ID(s) are each shared by several genes of the file ({n_rows} rows): "
+                f"{'; '.join(examples)}{more}. This happens with copies of a gene name made unique by R (Flg.1) or "
+                f"with a gene and one of its aliases. The rows are kept as separate genes; an H5AD export adds "
+                f"-1, -2 to the repeated IDs.")
+
     def write_names_and_gene_db(self, *, cell_ids: list[str], original_gene_names: list[str], gene_db: MapGene, output_dir: Path, result: dict, n_cells: int, n_genes: int, gene_db_queries: list[str] | None = None, organism_info: dict | None = None, file_feature_cols: set | None = None, file_uns_keys: set | None = None) -> tuple[list[Gene], set[str]]:
 
         # Write cell + raw gene names
@@ -2885,6 +2910,10 @@ class LoomFile:
         # DB-derived vectors
         ens_ids = [g.ensembl_id for g in parsed_genes]
         gene_names = [g.name for g in parsed_genes]
+
+        repeated_msg = self.repeated_accession_warning(ens_ids, original_gene_names)
+        if repeated_msg:
+            result.setdefault("warnings", []).append(repeated_msg)
 
         result["metadata"].append(self.write_metadata(ens_ids, "/row_attrs/Accession", n_cells=n_cells, n_genes=n_genes, imported=0, is_categorical=False))
         result["metadata"].append(self.write_metadata(gene_names, "/row_attrs/Gene", n_cells=n_cells, n_genes=n_genes, imported=0, is_categorical=False))
