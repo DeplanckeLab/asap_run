@@ -147,7 +147,9 @@ mat_dims  <- h5_in[["matrix"]]$dims
 n_samples <- as.integer(mat_dims[1])
 
 if (is_embedding_input) {
-  raw <- h5_in[[src_path]][,]
+  src_ds <- h5_in[[src_path]]
+  # A one-component embedding is stored 1-D: read it whole ([,] fails on a 1-D dataset), as one column.
+  raw <- if (length(src_ds$dims) == 1L) src_ds[] else src_ds[,]
   if (is.null(dim(raw))) raw <- matrix(raw, ncol = 1L)
   # v8 writers store embeddings as (n_samples x k) on disk = (k x n_samples) in hdf5r: test that layout first (k == n_samples)
   if (ncol(raw) == n_samples)      data_obs <- t(raw)

@@ -203,7 +203,13 @@ result$wait_time <- result$wait_time + ret$wait_time
 src_path <- sub("^/", "", args$input_meta)
 if (!h5_in$exists(src_path)) ErrorJSON(paste0("Source path '", args$input_meta, "' not found in LOOM file."))
 
-raw_emb  <- h5_in[[src_path]][,]
+src_ds   <- h5_in[[src_path]]
+# A 1-D dataset (one value per cell, e.g. a numeric cell annotation) is not a dimension reduction; [,] on it
+# fails with hdf5r's "Number of arguments not equal to number of dimensions: 2 vs. 1".
+if (length(src_ds$dims) != 2L)
+  ErrorJSON(paste0("Input '", args$input_meta, "' holds one value per cell, not a dimension reduction. UMAP needs ",
+                   "cells x components, such as a PCA output: run PCA and select its output as input."))
+raw_emb  <- src_ds[,]
 ca_len   <- h5_in[[CELL_ID_PATH]]$dims
 cell_ids <- as.character(h5_in[[CELL_ID_PATH]][])
 h5_in$close_all()

@@ -151,7 +151,9 @@ n_samples <- as.integer(mat_dims[1])
 if (is_embedding_input) {
   # Embedding stored as (n_samples x n_dims) on disk → hdf5r reads (n_dims x n_samples).
   # Orientation: detect which axis matches n_samples.
-  raw <- h5_in[[src_path]][,]
+  src_ds <- h5_in[[src_path]]
+  # A one-component embedding is stored 1-D: read it whole ([,] fails on a 1-D dataset), as one column.
+  raw <- if (length(src_ds$dims) == 1L) src_ds[] else src_ds[,]
   if (is.null(dim(raw))) raw <- matrix(raw, ncol = 1L)
   # Test the (n_dims x n_samples) layout first so a square embedding (n_dims == n_samples) is not used transposed.
   if (ncol(raw) == n_samples)      data_obs <- t(raw)       # transpose to samples x dims
