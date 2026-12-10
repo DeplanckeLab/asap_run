@@ -210,6 +210,16 @@ gene_ids <- as.character(h5_in[[GENE_ID_PATH]][])
 rownames(matrix_gxc) <- gene_ids; colnames(matrix_gxc) <- cell_ids
 
 # DoubletFinder normalizes and scales internally: it needs raw counts (same checks as doublet.scoring.v8.py / Scrublet)
+# A missing value (NaN, e.g. from a file cut short) turns its whole cell into NaN once normalized; DoubletFinder then
+# fails with "NAs are not allowed in subscripted assignments". The range checks below ignore them, so check first.
+# anyNA and range allocate nothing the size of the matrix; the per-cell count only runs when something is wrong.
+if (anyNA(matrix_gxc) || any(is.infinite(range(matrix_gxc, na.rm = TRUE)))) {
+  bad_per_cell <- vapply(seq_len(n_cells), function(j) sum(!is.finite(matrix_gxc[, j])), numeric(1))
+  na_cells <- which(bad_per_cell > 0)
+  ErrorJSON(sprintf("--input_meta contains %s missing or infinite values in %s of %s cells (first: cell %s). DoubletFinder needs a number in every value: use a count matrix without missing values (upload the complete file again if it was cut short).",
+                    format(sum(bad_per_cell), big.mark = ","), format(length(na_cells), big.mark = ","),
+                    format(n_cells, big.mark = ","), cell_ids[na_cells[1]]))
+}
 min_val <- min(matrix_gxc, na.rm = TRUE); max_val <- max(matrix_gxc, na.rm = TRUE)
 if (min_val < 0) ErrorJSON(sprintf("--input_meta appears to contain negative values (min=%.3f). DoubletFinder requires raw integer counts, not normalized or scaled data. Use the raw count matrix (e.g. /matrix).", min_val))
 if (max_val < 1 && n_genes > 100) ErrorJSON(sprintf("--input_meta values are all < 1 (max=%.4f). DoubletFinder requires raw integer counts, not normalized data. Use the raw count matrix (e.g. /matrix).", max_val))

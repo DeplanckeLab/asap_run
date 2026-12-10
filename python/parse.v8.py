@@ -2700,6 +2700,7 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
 class LoomFile:
     def __init__(self, output_path: str):
         self.loomPath = Path(output_path)
+        self.nonfinite_layer_warnings: list[str] = []  # imported layers holding NaN / Inf (see write_expression_matrix)
         # A leftover output.loom from a run that was killed mid-write can keep a stale
         # HDF5/NFS lock on its inode. Opening in "w" must acquire that lock before it can
         # truncate, so it fails even though "w" would overwrite. Unlinking first drops that
@@ -3246,6 +3247,10 @@ class LoomFile:
 
         total_zeros = 0
         is_integer = True
+        # NaN / Inf values: an uploaded file can hold them (H5AD, Loom, MTX...); they break normalization, HVG, PCA
+        n_nonfinite = 0
+        cells_nonfinite = np.zeros(n_cells, dtype=bool)
+        first_nonfinite = None  # (cell index, gene index)
 
         compute = gene_metadata is not None
         cell_depth = np.zeros(n_cells, dtype=np.float64) if compute else None
@@ -3271,6 +3276,14 @@ class LoomFile:
                 # SPARSE PATH (Faster)
                 # Calculate stats on .data only (ignore zeros)
                 total_zeros += (block.shape[0] * block.shape[1]) - block.nnz
+                bad = ~np.isfinite(block.data)
+                if bad.any():
+                    coo = block.tocoo()
+                    bad_coo = ~np.isfinite(coo.data)
+                    n_nonfinite += int(bad_coo.sum())
+                    cells_nonfinite[start + coo.row[bad_coo]] = True
+                    if first_nonfinite is None:
+                        first_nonfinite = (start + int(coo.row[bad_coo][0]), int(coo.col[bad_coo][0]))
                 # Check integers only on non-zero elements
                 if is_integer:
                     # Check if any non-zero element is not an integer. We assume structural zeros are integers (0), so we only check .data
@@ -3299,6 +3312,13 @@ class LoomFile:
                 # DENSE PATH
                 chunk_cxg = np.asarray(block, dtype=DEFAULT_NP_DTYPE)
                 total_zeros += int(chunk_cxg.size - np.count_nonzero(chunk_cxg))
+                bad = ~np.isfinite(chunk_cxg)
+                if bad.any():
+                    n_nonfinite += int(bad.sum())
+                    cells_nonfinite[start:end] |= bad.any(axis=1)
+                    if first_nonfinite is None:
+                        r, c = np.argwhere(bad)[0]
+                        first_nonfinite = (start + int(r), int(c))
                 
                 if is_integer and not np.all(np.floor(chunk_cxg) == chunk_cxg):
                     is_integer = False
@@ -3313,6 +3333,12 @@ class LoomFile:
                     if prot_mask.any(): cell_prot[start:end] = chunk_cxg[:, prot_mask].sum(axis=1)
 
                 dset[:, start:end] = chunk_cxg.T
+
+        if n_nonfinite:
+            message = self.nonfinite_message(dest_path, n_nonfinite, int(cells_nonfinite.sum()), n_cells, first_nonfinite)
+            if dest_path == "/matrix":
+                ErrorJSON(message)
+            self.nonfinite_layer_warnings.append(message)
 
         def to_percentage(subset_sum, total_sum):
             if subset_sum is None or total_sum is None: return None
@@ -3331,6 +3357,27 @@ class LoomFile:
             "empty_genes": int(np.sum(gene_sum == 0)) if gene_sum is not None else None,
         }
         return stats
+
+    def nonfinite_message(self, dest_path: str, n_values: int, n_bad_cells: int, n_cells: int, first: tuple[int, int]) -> str:
+        """Message for NaN / Inf values written to dest_path: an error for /matrix, a warning for another layer."""
+        def name_at(path: str, i: int, fallback: str) -> str:
+            try:
+                if path in self.handle and i < self.handle[path].shape[0]:
+                    v = self.handle[path][i]
+                    v = v.decode() if isinstance(v, bytes) else str(v)
+                    if v and v != "__unknown":
+                        return v
+            except Exception:
+                pass
+            return fallback
+        cell = name_at("/col_attrs/CellID", first[0], f"#{first[0] + 1}")
+        gene = name_at("/row_attrs/Original_Gene", first[1], name_at("/row_attrs/Gene", first[1], f"#{first[1] + 1}"))
+        where = (f"{n_values:,} NaN or infinite values in {n_bad_cells:,} of {n_cells:,} cells "
+                 f"(first: cell {cell}, gene {gene})")
+        if dest_path == "/matrix":
+            return (f"The matrix has {where}. Every value must be a number: replace them (for example with 0) in your "
+                    "file and upload it again.")
+        return f"The imported matrix {dest_path} has {where}. Steps run on it may fail."
 
     @staticmethod
     def _reserved_paths() -> set[str]:
@@ -4265,6 +4312,8 @@ def parse(args):
         else:
             ErrorJSON(f"Unknown file type: {args.filetype}")
         
+        result["warnings"].extend(loom.nonfinite_layer_warnings)
+
         # Finalize by writing stats
         loom.finalize(result, stats, result["nber_cols"], result["nber_rows"])
         completed = True
