@@ -568,7 +568,14 @@ def convert_chunked(
     chunk_cells: int,
     tmp_parent: str,
     warnings: list[str] | None = None,
+    scfair_genes: str | None = None,
+    report: dict | None = None,
 ) -> tuple[int, int, dict]:
+    """Stream the loom into an H5AD.
+
+    scfair_genes (keep_max | keep_first | sum) writes the scFAIR-compliant variant: one gene per Ensembl ID, genes
+    not found in Ensembl left out (see scfair_gene_reduction.py). Its summary and notes go into `report`.
+    """
     import h5py
     from anndata_mapping_loom_export import (
         build_obs_var_obsm_varm,
@@ -586,12 +593,31 @@ def convert_chunked(
     raw_x_path = str(raw_x_path) if raw_x_path else None
     layers_map = mapping.get("layers") if isinstance(mapping.get("layers"), dict) else {}
 
-    with h5py.File(loom_file, "r") as hf:
-        n_genes, n_cells = matrix_shape(hf, x_path)
-        obs, var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells, warnings=warnings)
-
     if chunk_cells <= 0:
         raise ValueError("chunk_cells must be positive")
+
+    reduction = None
+    with h5py.File(loom_file, "r") as hf:
+        n_genes, n_cells = matrix_shape(hf, x_path)
+        if scfair_genes:
+            # The -1/-2 renaming warning of the plain export does not apply: the reduced index is unique.
+            obs, var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells, warnings=None)
+            reduction, var, varm = _reduce_genes_for_scfair(
+                hf, mapping, scfair_genes, var, varm, n_genes, n_cells, chunk_cells, x_path, raw_x_path, report
+            )
+        else:
+            obs, var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells, warnings=warnings)
+    gene_map = reduction.gene_map if reduction is not None else None
+    n_genes_out = reduction.n_genes_out if reduction is not None else n_genes
+
+    def read_cells(ds, start, end):
+        block = read_matrix_csr_cells_by_genes(ds, start, end)
+        if gene_map is None:
+            return block
+        block = (block @ gene_map).tocsr()
+        block.eliminate_zeros()
+        block.sort_indices()
+        return block
 
     print(
         f"Using anndata_mapping x_path={x_path} raw_x_path={raw_x_path} "
@@ -635,10 +661,10 @@ def convert_chunked(
                         f"({end - start} cells)",
                         flush=True,
                     )
-                    X = read_matrix_csr_cells_by_genes(x_ds, start, end)
+                    X = read_cells(x_ds, start, end)
                     _append_csr_chunk(x_scratch, X)
                     for name, ds in extra_dss.items():
-                        block = read_matrix_csr_cells_by_genes(ds, start, end)
+                        block = read_cells(ds, start, end)
                         _append_csr_chunk(extra_scratches[name], block)
                         del block
                     del X
@@ -658,7 +684,7 @@ def convert_chunked(
             loom_file=loom_file,
             mapping=mapping,
             n_cells=n_cells,
-            n_genes=n_genes,
+            n_genes=n_genes_out,
             has_raw=has_raw,
             layer_names=layer_names,
         )
@@ -666,7 +692,56 @@ def convert_chunked(
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return n_cells, n_genes, mapping
+    return n_cells, n_genes_out, mapping
+
+
+def _reduce_genes_for_scfair(hf, mapping, policy, var, varm, n_genes, n_cells, chunk_cells, x_path, raw_x_path,
+                             report):
+    """Plan the scFAIR gene reduction and subset var / varm to one row per Ensembl ID."""
+    import numpy as np
+    import pandas as pd
+    from anndata_mapping_loom_export import _as_1d_strings, _decode_attr_values, resolve_dataset
+    from scfair_gene_reduction import plan_gene_reduction, row_totals_from_loom
+
+    var_path = mapping.get("var_path") or "/row_attrs"
+    var_index_key = mapping.get("var_index_key") or "Accession"
+    accessions = _as_1d_strings(_decode_attr_values(hf[var_path][var_index_key][()]))
+    names = None
+    for key in ("Original_Gene", "Gene"):
+        if key in hf[var_path]:
+            names = _as_1d_strings(_decode_attr_values(hf[var_path][key][()]))
+            break
+
+    totals = None
+    if policy == "keep_max":
+        # "Most counts": the raw counts when the mapping declares them, X otherwise.
+        totals_path = raw_x_path or x_path
+        print(f"scFAIR genes: summing {totals_path} per gene to keep the most expressed row of each Ensembl ID",
+              flush=True)
+        totals = row_totals_from_loom(resolve_dataset(hf, totals_path), n_cells, chunk_cells)
+
+    reduction = plan_gene_reduction(accessions, policy, totals)
+    if reduction.n_genes_out == 0:
+        raise ValueError(
+            f"none of the {n_genes:,} genes was found in Ensembl, so no gene can be written to a scFAIR H5AD "
+            f"(its gene index must be Ensembl IDs). Check that the project's species is right."
+        )
+
+    keep = reduction.keep_rows
+    var = var.iloc[keep].copy()
+    if var_index_key in var.columns:
+        # Added by the plain export when it renamed repeats; here the index already holds these IDs.
+        var = var.drop(columns=[var_index_key])
+    var.index = pd.Index(reduction.accessions, name=var.index.name)
+    varm = {key: np.asarray(arr)[keep] for key, arr in varm.items()}
+
+    notes = reduction.messages(names)
+    for note in notes:
+        print(f"scFAIR genes: {note}", flush=True)
+    if report is not None:
+        report["scfair_genes"] = reduction.summary()
+        report["messages"] = notes
+    return reduction, var, varm
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -688,6 +763,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Unused (kept for StdMethod CLI compatibility). feature_name comes from the loom.",
     )
+    parser.add_argument(
+        "--scfair_genes",
+        choices=["keep_max", "keep_first", "sum"],
+        default=None,
+        help="Write the scFAIR-compliant H5AD: one gene per Ensembl ID (genes not found in Ensembl left out); "
+        "genes sharing an ID keep the most expressed row (keep_max), the first row (keep_first) or are summed "
+        "(sum). Without it, every loom row is written (repeated IDs get -1, -2, ...).",
+    )
     args = parser.parse_args(argv)
 
     loom_file = args.input
@@ -702,11 +785,12 @@ def main(argv: list[str] | None = None) -> int:
         fail(f"Input loom not found: {loom_file}", output_json)
 
     warnings: list[str] = []
+    report: dict = {}
     try:
         apply_numpy_compat()
         print(
             f"Converting {loom_file} -> {h5ad_file} "
-            f"(chunk_cells={args.chunk_cells}, converter=chunked)",
+            f"(chunk_cells={args.chunk_cells}, converter=chunked, scfair_genes={args.scfair_genes})",
             flush=True,
         )
         n_obs, n_vars, mapping = convert_chunked(
@@ -715,6 +799,8 @@ def main(argv: list[str] | None = None) -> int:
             chunk_cells=args.chunk_cells,
             tmp_parent=output_dir,
             warnings=warnings,
+            scfair_genes=args.scfair_genes,
+            report=report,
         )
     except Exception as exc:  # noqa: BLE001 - surface any convert failure in output.json
         for path in (h5ad_file, f"{h5ad_file}.partial"):
@@ -746,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
         "anndata_mapping_x_path": mapping.get("x_path"),
         "anndata_mapping_raw_x_path": mapping.get("raw_x_path"),
     }
+    payload.update(report)  # scfair_genes summary and its messages, when --scfair_genes is set
     if warnings:
         payload["warnings"] = warnings
     write_output_json(output_json, payload)
