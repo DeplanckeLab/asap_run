@@ -705,7 +705,57 @@ def check_file_type(file_path):
 def count_nonempty_lines(filepath):
     import subprocess
     result = subprocess.run(['wc', '-l', filepath], capture_output=True, text=True)
-    return int(result.stdout.strip().split()[0])
+    n = int(result.stdout.strip().split()[0])
+    # wc -l counts newlines: a last line without one (a file cut short, or simply no final newline) was missed
+    return n + (0 if ends_with_newline(filepath) else 1)
+
+def ends_with_newline(filepath) -> bool:
+    """True for an empty file or one whose last byte is a newline."""
+    with open(filepath, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            return True
+        f.seek(-1, os.SEEK_END)
+        return f.read(1) in (b"\n", b"\r")
+
+def cut_short_last_line(filepath, delim: str, header: bool):
+    """(first field, delimiters in the last line, delimiters in the first data line) when the file ends in the middle
+    of a line shorter than its first data line, i.e. it was cut short (interrupted upload or export); None otherwise.
+
+    Reads only the first two lines and the end of the file, backwards in 1 MiB blocks up to the last newline.
+    """
+    if ends_with_newline(filepath):
+        return None
+    d = delim.encode("utf-8")
+    with open(filepath, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = size = f.tell()
+        n_delims, start = 0, None
+        while pos > 0:
+            read_from = max(0, pos - (1 << 20))
+            f.seek(read_from)
+            chunk = f.read(pos - read_from)
+            nl = chunk.rfind(b"\n")
+            if nl >= 0:
+                n_delims += chunk[nl + 1:].count(d)
+                start = read_from + nl + 1
+                break
+            n_delims += chunk.count(d)
+            pos = read_from
+        if start is None:
+            return None  # a single line
+        f.seek(0)
+        first = f.readline()
+        if header:
+            first = f.readline()
+        if not first or f.tell() > start:
+            return None  # the last line is the first data line
+        first_delims = first.rstrip(b"\r\n").count(d)
+        if n_delims >= first_delims:
+            return None
+        f.seek(start)
+        name = f.read(min(4096, size - start)).split(d, 1)[0].decode("utf-8", "replace").strip().strip('"')
+    return name, n_delims, first_delims
 
 def is_rds_file(file_path):
     # saveRDS() compresses with gzip (default), bzip2 or xz; readRDS() reads all three directly
@@ -1503,6 +1553,20 @@ class TextHandler:
         import pandas as pd
         import warnings
         
+        # Decode escape characters in separator
+        param_delim = bytes(args.delim, "utf-8").decode("unicode_escape")
+
+        # A file cut short (interrupted upload or export) ends in the middle of a row: say so now, parsing would fail
+        cut = cut_short_last_line(file_path, param_delim, args.header == 'true')
+        if cut:
+            name, last_delims, first_delims = cut
+            with_names = args.col != 'none'  # the row name takes one field
+            last_values, first_values = last_delims + (0 if with_names else 1), first_delims + (0 if with_names else 1)
+            row = f"its last row ({name})" if args.col == 'first' and name else "its last row"
+            ErrorJSON(f"The file looks cut short: {row} has {last_values:,} values where the first row has "
+                      f"{first_values:,}, and the file ends in the middle of that row. The upload or the export of the "
+                      "file was probably interrupted. Upload the complete file again.")
+
         # Count n_rows
         nGenes = count_nonempty_lines(file_path)
 
@@ -1518,9 +1582,6 @@ class TextHandler:
         else:
             param_col = False
             
-        # Decode escape characters in separator
-        param_delim = bytes(args.delim, "utf-8").decode("unicode_escape")
-        
         # Read first 10 rows
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always", pd.errors.ParserWarning)
