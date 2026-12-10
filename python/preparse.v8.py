@@ -10,6 +10,9 @@ import tarfile # To check if file is a TAR archive
 from pathlib import Path # Needed for file extension manipulation
 import shutil # For moving files and removing directories
 from text_input_checks import delimiter_hint, html_page_message  # sibling module in /srv
+from anndata_store import (  # sibling module in /srv
+    MuDataRnaView, StoreError, is_dataset, is_group, is_mudata_file, open_zarr_anndata, zarr_zip_layout,
+)
 
 _OUTPUT_DIR = None
 
@@ -69,6 +72,14 @@ def scrub_json_value(value):
 def dumps_output_json(result):
     return json.dumps(scrub_json_value(result), ensure_ascii=False, allow_nan=False)
 
+def write_output_json(args, result):
+    json_str = dumps_output_json(result)
+    if args.o:
+        with open(os.path.join(args.o, "output.json"), "w", encoding="utf-8") as out:
+            out.write(json_str)
+    else:
+        print(json_str)
+
 custom_help = """
 Preparsing Mode
 
@@ -87,6 +98,8 @@ Options:
 class FileType:
     H5_10x = 'H5_10x'
     H5AD = 'H5AD'
+    ZARR = 'ZARR' # AnnData-Zarr store archived as .zarr.zip
+    H5MU = 'H5MU' # MuData
     LOOM = 'LOOM'
     RDS = 'RDS'
     MEX = 'MEX'
@@ -673,8 +686,9 @@ def decompress_if_needed(file_path, sel, original_input=None):
 def check_file_type(file_path):   
     with open(file_path, 'rb') as f:
         magic = f.read(8)
-        if magic != b'\x89HDF\r\n\x1a\n':
-            return FileType.RAW_TEXT  # Not HDF5, no need to try h5py
+    # An .h5mu file starts with a 512-byte user block: its HDF5 signature is further on
+    if magic != b'\x89HDF\r\n\x1a\n' and not h5py.is_hdf5(file_path):
+        return FileType.RAW_TEXT  # Not HDF5, no need to try h5py
     
     # It should be an HDF5
     try:
@@ -688,6 +702,10 @@ def check_file_type(file_path):
             # Loom format detection
             if {'matrix', 'row_attrs', 'col_attrs'}.issubset(f.keys()):
                 return FileType.LOOM
+
+            # MuData H5MU detection (before H5AD: a .h5mu has global obs and var, its X are in /mod)
+            if is_mudata_file(f):
+                return FileType.H5MU
 
             # AnnData H5AD detection
             if {'X', 'obs', 'var'}.issubset(f.keys()):
@@ -782,6 +800,9 @@ def is_rds_file(file_path):
 def preparse(args):
     if is_rds_file(args.f):
         RdsHandler.preparse(args, args.f)
+    elif zarr_zip_layout(args.f) is not None:
+        # An AnnData-Zarr store archived as .zarr.zip is one dataset, not an archive of files to choose from
+        ZarrHandler.preparse(args, args.f)
     else:
         # Decompress unique zip files, or treat as archive
         list_files, archive_path = decompress_if_needed(args.f, args.sel)
@@ -804,6 +825,8 @@ def preparse(args):
                 H510xHandler.preparse(args, file_path)
             elif file_type == FileType.H5AD:
                 H5ADHandler.preparse(args, file_path)
+            elif file_type == FileType.H5MU:
+                H5MUHandler.preparse(args, file_path)
             elif file_type == FileType.LOOM:
                 LoomHandler.preparse(args, file_path)
             elif file_type == FileType.RAW_TEXT:
@@ -904,10 +927,10 @@ class H5ADHandler:
             (newer AnnData, e.g. CELLxGENE Visium H5ADs)
         """
         # Compound dataset
-        if isinstance(grp, h5py.Dataset):
+        if is_dataset(grp):
             return int(grp.shape[0]) if len(grp.shape) >= 1 else default
 
-        if not isinstance(grp, h5py.Group):
+        if not is_group(grp):
             return default
 
         # Prefer the _index dataset if declared
@@ -916,19 +939,19 @@ class H5ADHandler:
             idx_attr = idx_attr.decode()
         for key in ([idx_attr] if idx_attr else []) + ['_index']:
             item = grp[key] if key in grp else None
-            if isinstance(item, h5py.Dataset):
+            if is_dataset(item):
                 return int(item.shape[0])
             # Nullable-string-array index {values, mask} (anndata >= 0.11 with pandas >= 3)
-            if isinstance(item, h5py.Group) and 'values' in item and isinstance(item['values'], h5py.Dataset):
+            if is_group(item) and 'values' in item and is_dataset(item['values']):
                 return int(item['values'].shape[0])
 
         # Otherwise scan columns until we find one with a recoverable length
         for key in grp.keys():
             item = grp[key]
-            if isinstance(item, h5py.Dataset) and len(item.shape) >= 1:
+            if is_dataset(item) and len(item.shape) >= 1:
                 return int(item.shape[0])
             # New-style categorical: Group with 'codes' dataset (1D, length == n_rows)
-            if isinstance(item, h5py.Group) and 'codes' in item and isinstance(item['codes'], h5py.Dataset):
+            if is_group(item) and 'codes' in item and is_dataset(item['codes']):
                 return int(item['codes'].shape[0])
 
         return default
@@ -946,7 +969,7 @@ class H5ADHandler:
         for k in spatial_grp.keys():
             if k == 'is_single':
                 continue
-            if isinstance(spatial_grp[k], h5py.Group):
+            if is_group(spatial_grp[k]):
                 library_id = k
                 break
         return True, library_id
@@ -956,7 +979,7 @@ class H5ADHandler:
         if path not in f:
             return
         node = f[path]
-        if not (isinstance(node, h5py.Group) and "indptr" in node):
+        if not (is_group(node) and "indptr" in node):
             return
         ds = node["indptr"]
         n = int(ds.shape[0]) if ds.shape else 0
@@ -991,9 +1014,9 @@ class H5ADHandler:
             else:
                 return [f"{orientation}_{i+1}" for i in range(n)]
 
-            if isinstance(item, h5py.Dataset):
+            if is_dataset(item):
                 idx_data = item[:]
-            elif isinstance(item, h5py.Group) and 'values' in item and 'mask' in item:
+            elif is_group(item) and 'values' in item and 'mask' in item:
                 # AnnData nullable-string-array (and related): {values, mask}
                 values = item['values'][:]
                 mask = np.asarray(item['mask'][:], dtype=bool)
@@ -1003,9 +1026,9 @@ class H5ADHandler:
                         idx_data.append('nan')
                     else:
                         idx_data.append(v.decode('utf-8') if isinstance(v, (bytes, np.bytes_)) else str(v))
-            elif isinstance(item, h5py.Group) and 'categories' in item and 'codes' in item:
+            elif is_group(item) and 'categories' in item and 'codes' in item:
                 cat_node = item['categories']
-                if isinstance(cat_node, h5py.Group): # anndata >= 0.11 with pandas >= 3: nullable-string-array {values, mask}
+                if is_group(cat_node): # anndata >= 0.11 with pandas >= 3: nullable-string-array {values, mask}
                     cat_values = cat_node['values'][:]
                     cat_mask = np.asarray(cat_node['mask'][:], dtype=bool)
                 else:
@@ -1030,7 +1053,7 @@ class H5ADHandler:
         the first rows of a dense one. The 10x10 preview corner is often all zeros, which looks like counts.
         Returns (is_count, dtype): 1 = non-negative integers, 0 = not, -1 = unknown (no non-zero value read)."""
         node = f[path]
-        if isinstance(node, h5py.Group):
+        if is_group(node):
             if "data" not in node:
                 return -1, None
             ds = node["data"]
@@ -1066,7 +1089,7 @@ class H5ADHandler:
         encoding = encoding.decode() if isinstance(encoding, bytes) else str(encoding)
         matrix = [[0.0] * nc for _ in range(nr)]
 
-        if isinstance(grp, h5py.Dataset):
+        if is_dataset(grp):
             # Dense
             matrix = grp[:nr, :nc].tolist()
         elif 'data' in grp and 'indices' in grp and 'indptr' in grp:
@@ -1099,103 +1122,160 @@ class H5ADHandler:
 
     @staticmethod
     def preparse(args, file_path):
+        with h5py.File(file_path, 'r') as f:
+            result = H5ADHandler.preparse_anndata(f, file_path, FileType.H5AD)
+        write_output_json(args, result)
+
+    @staticmethod
+    def preparse_anndata(f, file_path, detected_format):
+        """Preparsing result of the AnnData opened as `f`: an h5py file (.h5ad), or an h5py-like root from
+        anndata_store (an AnnData-Zarr store, the RNA modality of a MuData file), read by the same code."""
         result = {
-            "detected_format": FileType.H5AD,
+            "detected_format": detected_format,
             "file_path": file_path,
             "list_groups": []
         }
 
-        with h5py.File(file_path, 'r') as f:
-            # X shape is (n_cells, n_genes)
-            nCells, nGenes = H5ADHandler.get_size(f, '/X')
+        # X shape is (n_cells, n_genes)
+        nCells, nGenes = H5ADHandler.get_size(f, '/X')
 
-            genes = H5ADHandler.extract_index(f, '/var', orientation='Gene')
-            cells = H5ADHandler.extract_index(f, '/obs', orientation='Cell')
+        genes = H5ADHandler.extract_index(f, '/var', orientation='Gene')
+        cells = H5ADHandler.extract_index(f, '/obs', orientation='Cell')
 
-            # Detect spatial transcriptomics datasets (Visium / Slide-seqV2). The presence
-            # of /uns/spatial is the scFAIR v7.1.0 marker. is_spatial is always
-            # emitted as 0 or 1 so downstream consumers don't need to test for
-            # key existence (matches the is_count / is_count_table convention).
-            is_spatial, spatial_library_id = H5ADHandler.detect_spatial(f)
-            result["is_spatial"] = 1 if is_spatial else 0
-            if is_spatial and spatial_library_id is not None:
-                result["spatial_library_id"] = spatial_library_id
+        # Detect spatial transcriptomics datasets (Visium / Slide-seqV2). The presence
+        # of /uns/spatial is the scFAIR v7.1.0 marker. is_spatial is always
+        # emitted as 0 or 1 so downstream consumers don't need to test for
+        # key existence (matches the is_count / is_count_table convention).
+        is_spatial, spatial_library_id = H5ADHandler.detect_spatial(f)
+        result["is_spatial"] = 1 if is_spatial else 0
+        if is_spatial and spatial_library_id is not None:
+            result["spatial_library_id"] = spatial_library_id
 
-            # Collect all matrix paths to report
-            matrix_paths = []
+        # Collect all matrix paths to report
+        matrix_paths = []
 
-            if '/X' in f:
-                matrix_paths.append(('/X', nCells, nGenes))
+        if '/X' in f:
+            matrix_paths.append(('/X', nCells, nGenes))
 
-            if '/raw' in f:
-                raw_grp = f['raw']
-                # raw/X uses raw's own var (may differ in gene count)
-                raw_nGenes = nGenes
-                if 'var' in raw_grp:
-                    # raw can have more genes than filtered X. The first child of raw/var
-                    # may be a Group (categorical encoded as {categories, codes}), not a
-                    # Dataset, so we use the robust get_table_size helper instead of
-                    # blindly grabbing the first key's .shape.
-                    raw_var_size = H5ADHandler.get_table_size(raw_grp['var'], default=nGenes)
-                    raw_nGenes = raw_var_size
-                if 'X' in raw_grp:
-                    raw_nCells, raw_nGenes = H5ADHandler.get_size(f, '/raw/X')
-                    matrix_paths.append(('/raw/X', raw_nCells, raw_nGenes))
+        if '/raw' in f:
+            raw_grp = f['raw']
+            # raw/X uses raw's own var (may differ in gene count)
+            raw_nGenes = nGenes
+            if 'var' in raw_grp:
+                # raw can have more genes than filtered X. The first child of raw/var
+                # may be a Group (categorical encoded as {categories, codes}), not a
+                # Dataset, so we use the robust get_table_size helper instead of
+                # blindly grabbing the first key's .shape.
+                raw_var_size = H5ADHandler.get_table_size(raw_grp['var'], default=nGenes)
+                raw_nGenes = raw_var_size
+            if 'X' in raw_grp:
+                raw_nCells, raw_nGenes = H5ADHandler.get_size(f, '/raw/X')
+                matrix_paths.append(('/raw/X', raw_nCells, raw_nGenes))
 
-            if '/layers' in f:
-                for layer_name in f['/layers']:
-                    layer_path = f'/layers/{layer_name}'
-                    lCells, lGenes = H5ADHandler.get_size(f, layer_path)
-                    matrix_paths.append((layer_path, lCells, lGenes))
+        if '/layers' in f:
+            for layer_name in f['/layers']:
+                layer_path = f'/layers/{layer_name}'
+                lCells, lGenes = H5ADHandler.get_size(f, layer_path)
+                matrix_paths.append((layer_path, lCells, lGenes))
 
-            for path, nC, nG in matrix_paths:
-                H5ADHandler.verify_sparse_readable(f, path, file_path)
-                # For raw, genes may differ — re-extract from raw/var
-                if path.startswith('/raw/'):
-                    g = H5ADHandler.extract_index(f, 'raw/var', orientation='Gene')
-                    c = cells
-                else:
-                    g, c = genes, cells
+        for path, nC, nG in matrix_paths:
+            H5ADHandler.verify_sparse_readable(f, path, file_path)
+            # For raw, genes may differ — re-extract from raw/var
+            if path.startswith('/raw/'):
+                g = H5ADHandler.extract_index(f, 'raw/var', orientation='Gene')
+                c = cells
+            else:
+                g, c = genes, cells
 
-                try:
-                    matrix = H5ADHandler.extract_matrix(f, path, nC, nG)
-                    arr = np.array(matrix)
-                    is_count = int((arr % 1 == 0).all())
-                except OSError as e:
-                    msg = hdf5_io_error_message(e, file_path)
-                    if msg:
-                        ErrorJSON(msg)
-                    raise
-                except Exception as e:
-                    matrix = []
-                    is_count = -1
+            try:
+                matrix = H5ADHandler.extract_matrix(f, path, nC, nG)
+                arr = np.array(matrix)
+                is_count = int((arr % 1 == 0).all())
+            except OSError as e:
+                msg = hdf5_io_error_message(e, file_path)
+                if msg:
+                    ErrorJSON(msg)
+                raise
+            except Exception as e:
+                matrix = []
+                is_count = -1
 
-                dtype = None
-                try:
-                    sampled, dtype = H5ADHandler.sample_value_stats(f, path)
-                    if sampled != -1:
-                        is_count = sampled
-                except Exception:
-                    pass # keep the preview-based guess
+            dtype = None
+            try:
+                sampled, dtype = H5ADHandler.sample_value_stats(f, path)
+                if sampled != -1:
+                    is_count = sampled
+            except Exception:
+                pass # keep the preview-based guess
 
-                entry = {
-                    "group": path,
-                    "nber_cols": nC,   # cells
-                    "nber_rows": nG,   # genes
-                    "is_count": is_count,
-                    "dtype": dtype,
-                    "genes": g,
-                    "cells": c,
-                    "matrix": matrix
-                }
-                result["list_groups"].append(entry)
+            entry = {
+                "group": path,
+                "nber_cols": nC,   # cells
+                "nber_rows": nG,   # genes
+                "is_count": is_count,
+                "dtype": dtype,
+                "genes": g,
+                "cells": c,
+                "matrix": matrix
+            }
+            result["list_groups"].append(entry)
+        return result
 
-        json_str = dumps_output_json(result)
-        if args.o:
-            with open(os.path.join(args.o, "output.json"), "w", encoding="utf-8") as out:
-                out.write(json_str)
-        else:
-            print(json_str)
+    @staticmethod
+    def uns_title(f):
+        """uns['title'] (string), or None."""
+        try:
+            node = f['/uns/title'] if '/uns/title' in f else None
+            if not is_dataset(node) or node.shape not in ((), (1,)):
+                return None
+            value = node[()]
+            if isinstance(value, np.ndarray):
+                value = value.ravel()[0] if value.size else None
+            if isinstance(value, (bytes, np.bytes_)):
+                value = value.decode('utf-8', 'replace')
+            if not isinstance(value, str):
+                return None
+            return value.strip() or None
+        except Exception:
+            return None
+
+class ZarrHandler:
+    """AnnData-Zarr store archived as one .zarr.zip file (Zarr format 2 or 3): read with zarr, like an .h5ad."""
+    @staticmethod
+    def preparse(args, file_path):
+        try:
+            store = open_zarr_anndata(file_path)
+        except StoreError as e:
+            ErrorJSON(str(e))
+        with store as f:
+            result = H5ADHandler.preparse_anndata(f, file_path, FileType.ZARR)
+            title = H5ADHandler.uns_title(f)
+        if title:
+            result["title"] = title
+        if store.notes:
+            result["warnings"] = list(store.notes)
+        write_output_json(args, result)
+
+class H5MUHandler:
+    """MuData .h5mu file: ASAP imports the RNA modality, mod['rna'], with the global obs, obsm and uns (see
+    anndata_store.MuDataRnaView). The other modalities (ATAC) are not imported; the upload page says so."""
+    @staticmethod
+    def preparse(args, file_path):
+        with h5py.File(file_path, 'r') as h5:
+            try:
+                view = MuDataRnaView(h5)
+            except StoreError as e:
+                ErrorJSON(str(e))
+            result = H5ADHandler.preparse_anndata(view, file_path, FileType.H5MU)
+            title = H5ADHandler.uns_title(view)
+            result["modalities"] = view.modalities
+            notes = [view.modality_note()] + view.warnings()
+        if title:
+            result["title"] = title
+        notes = [n for n in notes if n]
+        if notes:
+            result["warnings"] = notes
+        write_output_json(args, result)
 
 class LoomHandler:
     @staticmethod

@@ -65,6 +65,13 @@ from ensembl_release_names import (  # noqa: E402
     normalize_ercc_id,
 )
 from text_input_checks import delimiter_hint, html_page_message  # noqa: E402  (sibling module in /srv)
+from anndata_store import (  # noqa: E402  (sibling module in /srv)
+    MuDataRnaView,
+    StoreError,
+    is_dataset,
+    is_group,
+    open_zarr_anndata,
+)
 
 # Gene-detection sanity warnings (percent of input genes)
 HIGH_MISSING_PCT: Final[float] = 90.0 # > this % of genes NOT detected -> probably the wrong organism
@@ -87,7 +94,7 @@ def load_ensembl_release_gene_names(**kwargs):
 
 # Helper
 def _is_compound_dataset(node: h5py.HLObject) -> bool:
-    return isinstance(node, h5py.Dataset) and node.dtype.fields is not None
+    return is_dataset(node) and node.dtype.fields is not None
 
 class H5ADHandler:
     
@@ -100,10 +107,10 @@ class H5ADHandler:
         if shape is not None:
             return tuple(int(x) for x in shape)
 
-        if isinstance(node, h5py.Dataset):
+        if is_dataset(node):
             return tuple(int(x) for x in node.shape)
 
-        if isinstance(node, h5py.Group) and all(k in node for k in ("data", "indices", "indptr")):
+        if is_group(node) and all(k in node for k in ("data", "indices", "indptr")):
             enc = node.attrs.get("encoding-type", "csr_matrix")
             if isinstance(enc, bytes): enc = enc.decode()
             enc = str(enc)
@@ -144,7 +151,7 @@ class H5ADHandler:
     @staticmethod
     def extract_index(f: h5py.File, path: str) -> list[str]:
         node = f[path]
-        if isinstance(node, h5py.Group):
+        if is_group(node):
             raw = node.attrs.get("_index", "index")
             index_col_name = raw.decode() if isinstance(raw, bytes) else raw
             full_path = f"{path.rstrip('/')}/{index_col_name.lstrip('/')}"
@@ -154,9 +161,9 @@ class H5ADHandler:
                 ErrorJSON(f"Could not find the index column of {path} (looked for {index_col_name!r} and '_index').")
             item = f[full_path]
             # Dataset index (classic AnnData string/_index column)
-            if isinstance(item, h5py.Dataset):
+            if is_dataset(item):
                 return [v.decode() if isinstance(v, bytes) else str(v) for v in item[:]]
-            if isinstance(item, h5py.Group):
+            if is_group(item):
                 # Nullable string/integer/boolean: {values, mask}
                 if "values" in item and "mask" in item:
                     decoded = H5ADHandler._decode_nullable_group(item)
@@ -206,7 +213,7 @@ class H5ADHandler:
             return []
         
         node = f[table_path]
-        if isinstance(node, h5py.Group):
+        if is_group(node):
             cols = node.attrs.get('column-order', None)
             if cols is None:
                 cols = node.attrs.get('_column_names', None)
@@ -247,13 +254,13 @@ class H5ADHandler:
         candidates.append("/cat/" + col)
         
         for p in candidates:
-            if p in f and isinstance(f[p], h5py.Dataset):
+            if p in f and is_dataset(f[p]):
                 cats = f[p][:]
                 return [v.decode() if isinstance(v, (bytes, np.bytes_)) else str(v) for v in cats]
 
         # Fallback: categories stored in uns as "<col>_categories"
         for p in (f"uns/{col}_categories", f"/uns/{col}_categories"):
-            if p in f and isinstance(f[p], h5py.Dataset):
+            if p in f and is_dataset(f[p]):
                 cats = f[p][:]
                 return [v.decode() if isinstance(v, (bytes, np.bytes_)) else str(v) for v in cats]
         
@@ -262,7 +269,7 @@ class H5ADHandler:
     @staticmethod
     def _decode_enum_if_needed(item: h5py.Dataset) -> np.ndarray | None:
         """If dataset is H5T_ENUM, decode integer codes to string labels. Returns None if not enum."""
-        if not isinstance(item, h5py.Dataset):
+        if not is_dataset(item):
             return None
         enum_dict = h5py.check_enum_dtype(item.dtype)
         if enum_dict is None:
@@ -275,7 +282,7 @@ class H5ADHandler:
     @staticmethod
     def _decode_nullable_group(item: h5py.Group) -> np.ndarray | None:
         """Decode AnnData nullable-{integer,boolean,string-array} groups (values + mask)."""
-        if not isinstance(item, h5py.Group) or "values" not in item or "mask" not in item:
+        if not is_group(item) or "values" not in item or "mask" not in item:
             return None
         values = item["values"][:]
         mask = np.asarray(item["mask"][:], dtype=bool)
@@ -306,7 +313,7 @@ class H5ADHandler:
     def _decode_categories(item) -> list[str] | None:
         """Labels of a categorical column, as strings. anndata >= 0.11 with pandas >= 3 stores them as a
         nullable-string-array group {values, mask} instead of a dataset. Returns None for any other group."""
-        if isinstance(item, h5py.Group):
+        if is_group(item):
             if "values" not in item or "mask" not in item:
                 return None
             values = item["values"][:]
@@ -345,7 +352,7 @@ class H5ADHandler:
         if path not in f:
             return
         node = f[path]
-        if not (isinstance(node, h5py.Group) and "indptr" in node):
+        if not (is_group(node) and "indptr" in node):
             return
         ds = node["indptr"]
         n = int(ds.shape[0]) if ds.shape else 0
@@ -369,8 +376,8 @@ class H5ADHandler:
         Returns: get_block(start, end) -> ndarray(cells x genes)
         """
         node = f[src_path]
-        is_sparse = isinstance(node, h5py.Group) and all(k in node for k in ("data", "indices", "indptr"))
-        is_dense = isinstance(node, h5py.Dataset)
+        is_sparse = is_group(node) and all(k in node for k in ("data", "indices", "indptr"))
+        is_dense = is_dataset(node)
         
         if not (is_sparse or is_dense):
             ErrorJSON(f"Unsupported matrix layout at {src_path}")
@@ -448,7 +455,7 @@ class H5ADHandler:
         # Identify index column name if available
         node = f[group_path]
         index_col = None
-        if isinstance(node, h5py.Group):
+        if is_group(node):
             index_col = node.attrs.get('_index', '_index')
             if isinstance(index_col, bytes):
                 index_col = index_col.decode()
@@ -468,7 +475,7 @@ class H5ADHandler:
                     result.setdefault("warnings", []).append(f"Skipping {group_path}/{col} -> {loom_path} transfer: already exists.")
                 continue
 
-            if isinstance(node, h5py.Group):
+            if is_group(node):
                 # h5py "in" only checks immediate children; nested column-order
                 # paths like "Region/Tooth #" must be resolved via __getitem__.
                 try:
@@ -480,7 +487,7 @@ class H5ADHandler:
                     continue
                 
                 # New-style categorical group: {categories, codes}
-                if isinstance(item, h5py.Group) and 'categories' in item and 'codes' in item:
+                if is_group(item) and 'categories' in item and 'codes' in item:
                     cats = H5ADHandler._decode_categories(item['categories'])
                     if cats is None:
                         result.setdefault("warnings", []).append(
@@ -491,7 +498,7 @@ class H5ADHandler:
                     values = np.array([cats[c] if 0 <= c < len(cats) else "nan" for c in codes], dtype=object) # -1 = missing; out-of-range = corrupted
 
                 # Nullable integer/boolean/string: {values, mask}
-                elif isinstance(item, h5py.Group) and 'values' in item and 'mask' in item:
+                elif is_group(item) and 'values' in item and 'mask' in item:
                     values = H5ADHandler._decode_nullable_group(item)
                     if values is None:
                         result.setdefault("warnings", []).append(
@@ -500,7 +507,7 @@ class H5ADHandler:
                         continue
 
                 # Unknown / nested intermediate Group (e.g. parent of nested columns)
-                elif isinstance(item, h5py.Group):
+                elif is_group(item):
                     enc = item.attrs.get("encoding-type", None)
                     if isinstance(enc, bytes):
                         enc = enc.decode()
@@ -511,7 +518,7 @@ class H5ADHandler:
                     continue
                 
                 # Old-style categorical: codes in dataset, categories elsewhere
-                elif isinstance(item, h5py.Dataset) and np.issubdtype(item.dtype, np.integer):
+                elif is_dataset(item) and np.issubdtype(item.dtype, np.integer):
                     cats = H5ADHandler._find_categories_for_column(f, group_path, col)
                     if cats is not None:
                         codes = item[:]
@@ -530,7 +537,7 @@ class H5ADHandler:
                         else:
                             values = item[:]
                 
-                elif isinstance(item, h5py.Dataset):
+                elif is_dataset(item):
                     decoded = H5ADHandler._decode_enum_if_needed(item)
                     if decoded is not None:
                         values = np.array([str(v) for v in decoded.flat], dtype=object).reshape(decoded.shape)
@@ -602,7 +609,7 @@ class H5ADHandler:
             return
         
         group = f[group_path]
-        if not isinstance(group, h5py.Group):
+        if not is_group(group):
             return
         
         prefix = "col" if orientation == "CELL" else "row"
@@ -618,7 +625,7 @@ class H5ADHandler:
             try:
                 item = group[key]
                 
-                if not isinstance(item, h5py.Dataset):
+                if not is_dataset(item):
                     result.setdefault("warnings", []).append(f"Skipping {group_path}/{key}: not a dataset.")
                     continue
                 
@@ -747,11 +754,11 @@ class H5ADHandler:
                 
                 loom_path = f"/attrs/{attr_name}"
                 
-                if isinstance(item, h5py.Group):
+                if is_group(item):
                     walk(item, prefix=f"{attr_name}_")
                     continue
                 
-                if not isinstance(item, h5py.Dataset):
+                if not is_dataset(item):
                     continue
                 
                 if loom_path in existing_paths:
@@ -805,7 +812,7 @@ class H5ADHandler:
             return
 
         spatial_grp = f["uns/spatial"]
-        if not isinstance(spatial_grp, h5py.Group):
+        if not is_group(spatial_grp):
             return
 
         result["is_spatial"] = 1
@@ -815,7 +822,7 @@ class H5ADHandler:
         for k in spatial_grp.keys():
             if k == "is_single":
                 continue
-            if isinstance(spatial_grp[k], h5py.Group):
+            if is_group(spatial_grp[k]):
                 library_id = k
                 break
         if library_id is not None:
@@ -875,11 +882,11 @@ class H5ADHandler:
                 item = grp[key]
                 dest_path = f"{dest_prefix}/{key}"
 
-                if isinstance(item, h5py.Group):
+                if is_group(item):
                     walk_spatial(item, dest_path)
                     continue
 
-                if isinstance(item, h5py.Dataset):
+                if is_dataset(item):
                     if _is_compound_dataset(item):
                         H5ADHandler._write_compound_and_register(
                             item, loom, result, n_cells, n_genes, "GLOBAL",
@@ -953,105 +960,152 @@ class H5ADHandler:
             raise
 
         with h5_file as f:
-            if args.sel is not None:
-                if args.sel not in f:
-                    ErrorJSON(f"--sel path {args.sel!r} not found")
-                input_group = args.sel
-            else:
-                candidates = ["/X", "/raw/X", "/raw.X"]
-                matches = [g for g in candidates if g in f]
-                if len(matches) == 0:
-                    ErrorJSON(f"No candidate matrix found in {candidates}. Provide --sel.")
-                if len(matches) > 1:
-                    ErrorJSON(f"Multiple candidate matrices found {matches}. Provide --sel.")
-                input_group = matches[0]
+            return H5ADHandler.parse_anndata(args, f, file_path, out_dir, gene_db, loom, result)
 
-            result["input_group"] = input_group
-            n_cells, n_genes = H5ADHandler.get_size(f, input_group)
-            result["nber_cols"] = int(n_cells)
-            result["nber_rows"] = int(n_genes)
+    @staticmethod
+    def parse_anndata(args, f, file_path: str, out_dir: Path, gene_db: MapGene, loom, result):
+        """Parse the AnnData opened as `f`: an h5py file (.h5ad), or an h5py-like root from anndata_store (an
+        AnnData-Zarr store, the RNA modality of a MuData file), read by the same code."""
+        if args.sel is not None:
+            if args.sel not in f:
+                ErrorJSON(f"--sel path {args.sel!r} not found")
+            input_group = args.sel
+        else:
+            candidates = ["/X", "/raw/X", "/raw.X"]
+            matches = [g for g in candidates if g in f]
+            if len(matches) == 0:
+                ErrorJSON(f"No candidate matrix found in {candidates}. Provide --sel.")
+            if len(matches) > 1:
+                ErrorJSON(f"Multiple candidate matrices found {matches}. Provide --sel.")
+            input_group = matches[0]
 
-            var_path = "/var"
-            obs_path = "/obs"
-            obsm_path = "/obsm"
-            varm_path = "/varm"
-            if input_group == "/raw.X":
-                var_path = "/raw.var" if "/raw.var" in f else var_path
-                obs_path = "/raw.obs" if "/raw.obs" in f else obs_path
-                obsm_path = "/raw.obsm" if "/raw.obsm" in f else obsm_path
-                varm_path = "/raw.varm" if "/raw.varm" in f else varm_path
-            elif input_group == "/raw/X":
-                var_path = "/raw/var" if "/raw/var" in f else var_path
-                obs_path = "/raw/obs" if "/raw/obs" in f else obs_path
-                obsm_path = "/raw/obsm" if "/raw/obsm" in f else obsm_path
-                varm_path = "/raw/varm" if "/raw/varm" in f else varm_path
+        result["input_group"] = input_group
+        n_cells, n_genes = H5ADHandler.get_size(f, input_group)
+        result["nber_cols"] = int(n_cells)
+        result["nber_rows"] = int(n_genes)
 
-            gene_names, var_path = H5ADHandler.index_or_fallback(f, var_path, ("/var", "/raw/var", "/raw.var"), n_genes, "GENE", result)
-            cell_ids, obs_path = H5ADHandler.index_or_fallback(f, obs_path, ("/obs", "/raw/obs", "/raw.obs"), n_cells, "CELL", result)
+        var_path = "/var"
+        obs_path = "/obs"
+        obsm_path = "/obsm"
+        varm_path = "/varm"
+        if input_group == "/raw.X":
+            var_path = "/raw.var" if "/raw.var" in f else var_path
+            obs_path = "/raw.obs" if "/raw.obs" in f else obs_path
+            obsm_path = "/raw.obsm" if "/raw.obsm" in f else obsm_path
+            varm_path = "/raw.varm" if "/raw.varm" in f else varm_path
+        elif input_group == "/raw/X":
+            var_path = "/raw/var" if "/raw/var" in f else var_path
+            obs_path = "/raw/obs" if "/raw/obs" in f else obs_path
+            obsm_path = "/raw/obsm" if "/raw/obsm" in f else obsm_path
+            varm_path = "/raw/varm" if "/raw/varm" in f else varm_path
 
-            # Which scFAIR feature_* columns does the original file already carry?
-            # These come from var_path (and /var, since the fallback sweep also
-            # transfers it). If present, we keep them and skip recomputing.
-            scfair_feature_names = {"feature_biotype", "feature_type", "feature_reference",
-                                    "feature_chromosome", "feature_length"}
-            present_cols = set(H5ADHandler._table_columns(f, var_path))
-            if var_path != "/var":
-                present_cols |= set(H5ADHandler._table_columns(f, "/var"))
-            file_feature_cols = scfair_feature_names & present_cols
+        gene_names, var_path = H5ADHandler.index_or_fallback(f, var_path, ("/var", "/raw/var", "/raw.var"), n_genes, "GENE", result)
+        cell_ids, obs_path = H5ADHandler.index_or_fallback(f, obs_path, ("/obs", "/raw/obs", "/raw.obs"), n_cells, "CELL", result)
 
-            # Which scFAIR dataset-level (uns) keys does the file already carry?
-            scfair_uns_names = {"organism", "organism_ontology_term_id", "ensembl_database",
-                                "ensembl_release", "ensembl_assembly", "schema_version",
-                                "schema_reference"}
-            file_uns_keys = set()
-            if "/uns" in f and isinstance(f["/uns"], h5py.Group):
-                file_uns_keys = scfair_uns_names & set(f["/uns"].keys())
+        # Which scFAIR feature_* columns does the original file already carry?
+        # These come from var_path (and /var, since the fallback sweep also
+        # transfers it). If present, we keep them and skip recomputing.
+        scfair_feature_names = {"feature_biotype", "feature_type", "feature_reference",
+                                "feature_chromosome", "feature_length"}
+        present_cols = set(H5ADHandler._table_columns(f, var_path))
+        if var_path != "/var":
+            present_cols |= set(H5ADHandler._table_columns(f, "/var"))
+        file_feature_cols = scfair_feature_names & present_cols
 
-            parsed_genes, _ = loom.write_names_and_gene_db(cell_ids=cell_ids, original_gene_names=gene_names, gene_db=gene_db, output_dir=out_dir, result=result, n_cells=n_cells, n_genes=n_genes, organism_info=getattr(loom, "organism_info", None), file_feature_cols=file_feature_cols, file_uns_keys=file_uns_keys)
+        # Which scFAIR dataset-level (uns) keys does the file already carry?
+        scfair_uns_names = {"organism", "organism_ontology_term_id", "ensembl_database",
+                            "ensembl_release", "ensembl_assembly", "schema_version",
+                            "schema_reference"}
+        file_uns_keys = set()
+        if "/uns" in f and is_group(f["/uns"]):
+            file_uns_keys = scfair_uns_names & set(f["/uns"].keys())
 
-            # Write Expression Matrix
-            H5ADHandler.verify_sparse_readable(f, input_group, file_path)
-            block_reader = H5ADHandler._create_h5ad_block_reader(f=f, src_path=input_group, n_cells=n_cells, n_genes=n_genes)
-            stats = loom.write_expression_matrix(get_block=block_reader, n_cells=n_cells, n_genes=n_genes, gene_metadata=parsed_genes, dest_path="/matrix")
+        parsed_genes, _ = loom.write_names_and_gene_db(cell_ids=cell_ids, original_gene_names=gene_names, gene_db=gene_db, output_dir=out_dir, result=result, n_cells=n_cells, n_genes=n_genes, organism_info=getattr(loom, "organism_info", None), file_feature_cols=file_feature_cols, file_uns_keys=file_uns_keys)
 
-            ## Transfer Metadata
-            existing_paths = ({input_group} | {m.name for m in result["metadata"]} | LoomFile._reserved_paths())
-            
-            # Transfer OBS (Cells)
-            H5ADHandler._transfer_metadata(f, obs_path, loom, result, n_cells, n_genes, "CELL", existing_paths)
-            if obs_path != "/obs":
-                # Fallback sweep: pick up any /obs columns not present in /raw/obs.
-                # Columns shared with /raw/obs hit "already exists" by design — that's
-                # the normal case, so suppress the warning for this pass.
-                H5ADHandler._transfer_metadata(f, "/obs", loom, result, n_cells, n_genes, "CELL", existing_paths, silent_skip=True)
-            
-            # Transfer VAR (Genes)
-            H5ADHandler._transfer_metadata(f, var_path, loom, result, n_cells, n_genes, "GENE", existing_paths)
-            if var_path != "/var":
-                # Fallback sweep: pick up any /var columns not present in /raw/var.
-                H5ADHandler._transfer_metadata(f, "/var", loom, result, n_cells, n_genes, "GENE", existing_paths, silent_skip=True)
-            
-            # Transfer OBSM (Cell Embeddings)
-            H5ADHandler._transfer_multidimensional_metadata(f, obsm_path, loom, result, n_cells, n_genes, "CELL", existing_paths)
-            if obsm_path != "/obsm": 
-                H5ADHandler._transfer_multidimensional_metadata(f, "/obsm", loom, result, n_cells, n_genes, "CELL", existing_paths, silent_skip=True)
-            
-            # Transfer VARM (Gene Embeddings)
-            H5ADHandler._transfer_multidimensional_metadata(f, varm_path, loom, result, n_cells, n_genes, "GENE", existing_paths)
-            if varm_path != "/varm": 
-                H5ADHandler._transfer_multidimensional_metadata(f, "/varm", loom, result, n_cells, n_genes, "GENE", existing_paths, silent_skip=True)
+        # Write Expression Matrix
+        H5ADHandler.verify_sparse_readable(f, input_group, file_path)
+        block_reader = H5ADHandler._create_h5ad_block_reader(f=f, src_path=input_group, n_cells=n_cells, n_genes=n_genes)
+        stats = loom.write_expression_matrix(get_block=block_reader, n_cells=n_cells, n_genes=n_genes, gene_metadata=parsed_genes, dest_path="/matrix")
 
-            # Transfer uns (unstructured global metadata) — skips uns/spatial
-            H5ADHandler._transfer_unstructured_metadata(f, loom, result, n_cells, n_genes, existing_paths)
+        ## Transfer Metadata
+        existing_paths = ({input_group} | {m.name for m in result["metadata"]} | LoomFile._reserved_paths())
+        
+        # Transfer OBS (Cells)
+        H5ADHandler._transfer_metadata(f, obs_path, loom, result, n_cells, n_genes, "CELL", existing_paths)
+        if obs_path != "/obs":
+            # Fallback sweep: pick up any /obs columns not present in /raw/obs.
+            # Columns shared with /raw/obs hit "already exists" by design — that's
+            # the normal case, so suppress the warning for this pass.
+            H5ADHandler._transfer_metadata(f, "/obs", loom, result, n_cells, n_genes, "CELL", existing_paths, silent_skip=True)
+        
+        # Transfer VAR (Genes)
+        H5ADHandler._transfer_metadata(f, var_path, loom, result, n_cells, n_genes, "GENE", existing_paths)
+        if var_path != "/var":
+            # Fallback sweep: pick up any /var columns not present in /raw/var.
+            H5ADHandler._transfer_metadata(f, "/var", loom, result, n_cells, n_genes, "GENE", existing_paths, silent_skip=True)
+        
+        # Transfer OBSM (Cell Embeddings)
+        H5ADHandler._transfer_multidimensional_metadata(f, obsm_path, loom, result, n_cells, n_genes, "CELL", existing_paths)
+        if obsm_path != "/obsm": 
+            H5ADHandler._transfer_multidimensional_metadata(f, "/obsm", loom, result, n_cells, n_genes, "CELL", existing_paths, silent_skip=True)
+        
+        # Transfer VARM (Gene Embeddings)
+        H5ADHandler._transfer_multidimensional_metadata(f, varm_path, loom, result, n_cells, n_genes, "GENE", existing_paths)
+        if varm_path != "/varm": 
+            H5ADHandler._transfer_multidimensional_metadata(f, "/varm", loom, result, n_cells, n_genes, "GENE", existing_paths, silent_skip=True)
 
-            # Transfer uns/spatial separately (scFAIR v7.1.0 spatial schema:
-            # is_single + library_id with nested images and scalefactors)
-            H5ADHandler._transfer_spatial_metadata(f, loom, result, n_cells, n_genes, existing_paths)
+        # Transfer uns (unstructured global metadata) — skips uns/spatial
+        H5ADHandler._transfer_unstructured_metadata(f, loom, result, n_cells, n_genes, existing_paths)
 
-            # Transfer Layers + Alternative matrices like 'spliced'/'unspliced' or 'transformed'
-            H5ADHandler._transfer_layers(f, loom, result, n_cells, n_genes, existing_paths, input_group)
+        # Transfer uns/spatial separately (scFAIR v7.1.0 spatial schema:
+        # is_single + library_id with nested images and scalefactors)
+        H5ADHandler._transfer_spatial_metadata(f, loom, result, n_cells, n_genes, existing_paths)
+
+        # Transfer Layers + Alternative matrices like 'spliced'/'unspliced' or 'transformed'
+        H5ADHandler._transfer_layers(f, loom, result, n_cells, n_genes, existing_paths, input_group)
 
         return stats
+
+class ZarrHandler:
+    """AnnData-Zarr store archived as one .zarr.zip file (Zarr format 2 or 3): read with zarr and imported as an
+    .h5ad file (same matrices, metadata and embeddings)."""
+    @staticmethod
+    def parse(args, file_path: str, out_dir: Path, gene_db: MapGene, loom, result):
+        try:
+            store = open_zarr_anndata(file_path)
+        except StoreError as e:
+            ErrorJSON(str(e))
+        with store as f:
+            result["warnings"].extend(store.notes)
+            return H5ADHandler.parse_anndata(args, f, file_path, out_dir, gene_db, loom, result)
+
+class H5MUHandler:
+    """MuData .h5mu file: the project is made from the RNA modality, mod['rna'] (expression matrix, layers, raw, gene
+    metadata), with the global obs columns plus the mod['rna'].obs columns as cell metadata, the global plus the
+    mod['rna'] embeddings and uns (the global element wins on a name clash). The other modalities (ATAC) are not
+    imported: an ASAP project holds one expression matrix."""
+    @staticmethod
+    def parse(args, file_path: str, out_dir: Path, gene_db: MapGene, loom, result):
+        try:
+            h5_file = h5py.File(file_path, "r")
+        except OSError as e:
+            if "truncated file" in str(e).lower():
+                ErrorJSON(truncated_h5ad_error_message(e, file_path))
+            raise
+        with h5_file as f:
+            try:
+                view = MuDataRnaView(f)
+            except StoreError as e:
+                ErrorJSON(str(e))
+            result["modalities"] = view.modalities
+            note = view.modality_note()
+            if note:
+                print(note, file=sys.stderr)  # parsing log (stdout carries the JSON when -o is not given)
+                result["messages"].append(note)
+            for warning in view.warnings():
+                print(warning, file=sys.stderr)
+                result["warnings"].append(warning)
+            return H5ADHandler.parse_anndata(args, view, file_path, out_dir, gene_db, loom, result)
 
 class LoomHandler:
     @staticmethod
@@ -4248,6 +4302,8 @@ class MapGene:
 dispatch = {
     'H5_10x': H510xHandler.parse,
     'H5AD': H5ADHandler.parse,
+    'ZARR': ZarrHandler.parse,
+    'H5MU': H5MUHandler.parse,
     'LOOM': LoomHandler.parse,
     'RDS': RdsHandler.parse,
     'MEX': MexHandler.parse,
@@ -4435,7 +4491,7 @@ Parsing Mode
 Options:
   -f %s             File to parse.
   -o %s             Output folder.
-  --filetype %s     File type [RAW_TEXT, LOOM, H5_10x, H5AD, RDS, MEX]
+  --filetype %s     File type [RAW_TEXT, LOOM, H5_10x, H5AD, ZARR, H5MU, RDS, MEX]
   --header %s       The file has a header [true, false] (default: true).
   --col %s          Name Column [none, first, last] (default: first).
   --sel %s          Name of entry to load from archive or HDF5 (if multiple groups).
@@ -4454,7 +4510,7 @@ def main():
     parser = argparse.ArgumentParser(description='Parsing Mode Script', add_help=False)
     parser.add_argument('-f', metavar='File to parse', required=True)
     parser.add_argument('-o', metavar='Output folder', required=False)
-    parser.add_argument('--filetype', metavar='File type', choices=['H5_10x', 'H5AD', 'LOOM', 'RDS', 'MEX', 'RAW_TEXT'], required=True)
+    parser.add_argument('--filetype', metavar='File type', choices=['H5_10x', 'H5AD', 'ZARR', 'H5MU', 'LOOM', 'RDS', 'MEX', 'RAW_TEXT'], required=True)
     parser.add_argument('--header', metavar='[RAW_TEXT] Is there a header', choices=['true', 'false'], default='true', required=False)
     parser.add_argument('--col', metavar='[RAW_TEXT] Which column contains row names', choices=['none', 'first', 'last'], default='first', required=False)
     parser.add_argument('--sel', metavar='In case of multiple matrices, which one to use', default=None, required=False)
