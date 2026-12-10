@@ -4275,6 +4275,14 @@ def parse(args):
             if not completed:
                 Path(args.output_path).unlink(missing_ok=True)
     
+    # Data checks shown on asap_web's parsing page: "errors" (danger box, parsing still succeeded) and "messages" (notes).
+    # "parsing_checks" tells asap_web they are here; for output.json files without it, asap_web computes them itself.
+    check_errors, check_messages = parsing_check_messages(result, (organism_info or {}).get("name"))
+    if check_errors:
+        result["errors"] = check_errors
+    result["messages"].extend(check_messages)
+    result["parsing_checks"] = 1
+
     # Clean empty warnings
     if "warnings" in result and not result["warnings"]:
         del result["warnings"]
@@ -4289,6 +4297,47 @@ def parse(args):
             out.write(json_str)
     else:
         print(json_str)
+
+def parsing_check_messages(result: dict, organism_name: str | None) -> tuple[list[str], list[str]]:
+    """Checks of the parsed matrix shown on the parsing page: (errors, notes).
+
+    Errors do not fail the parsing; they say which parts of the pipeline will not work. Counts left at -1 were not
+    computed and are not checked. Rows are genes for every project type; columns are cells (single-cell) or samples
+    (bulk), which parse does not know, hence "cells or samples".
+    """
+    errors: list[str] = []
+    notes: list[str] = []
+    n_rows = int(result.get("nber_rows", -1))
+    n_cols = int(result.get("nber_cols", -1))
+
+    if 0 <= n_rows < 3:
+        errors.append("The dataset has fewer than 3 genes (rows). Many steps of the pipeline need at least 3 genes.")
+    if n_cols == 0:
+        errors.append("No cells or samples (columns) were read. The parsing parameters are probably wrong, in "
+                      "particular the delimiter.")
+    elif 0 < n_cols < 3:
+        errors.append("The dataset has fewer than 3 cells or samples (columns). Many steps of the pipeline need at "
+                      "least 3.")
+
+    if int(result.get("is_count_table", -1)) == 0:
+        errors.append("The original matrix contains non-integer values (floats). Many methods will NOT be available "
+                      "if your original file is not a count matrix.")
+
+    n_not_found = int(result.get("nber_not_found_genes", -1))
+    if n_not_found > 0 and n_rows > 0:
+        pct = round(n_not_found * 100 / n_rows, 2)
+        message = f"{n_not_found} ({pct}%) genes were not found in Ensembl"
+        if pct >= 5:
+            errors.append(f"{message}. Did you select the right species (now {organism_name or 'unknown'})? If not, "
+                          "reset the project.")
+        else:
+            notes.append(message)
+
+    n_zeros = int(result.get("nber_zeros", -1))
+    if n_zeros >= 0 and n_rows > 0 and n_cols > 0:
+        notes.append(f"{round(n_zeros * 100 / (n_rows * n_cols), 2)}% of values are zeros")
+
+    return errors, notes
 
 # Validation method for organism argument
 def positive_int(value):
