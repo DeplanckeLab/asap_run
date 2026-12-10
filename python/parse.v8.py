@@ -2550,7 +2550,49 @@ class TextHandler:
         if n_cells != len(cells):
             ErrorJSON(f"Parsed numeric matrix has {n_cells} columns but {len(cells)} cell names.")
 
+        missing_message = TextHandler.missing_values_message(num_df, genes_raw, cells)
+        if missing_message:
+            ErrorJSON(missing_message)
+
         return genes_raw, genes_norm, cells, num_df
+
+    @staticmethod
+    def missing_values_message(num_df, genes: list[str], cells: list[str]) -> str | None:
+        """Message for empty or NaN values in the numeric block of a text matrix, None when every value is a number.
+
+        polars reads an empty field, and the fields missing at the end of a row shorter than the others, as null; a
+        "NaN" text becomes NaN. Either reaches /matrix as NaN: the matrix is then not a count table, normalization turns
+        every cell holding one into NaN, and HVG, PCA and doublet calling fail with unclear errors. When the only missing
+        values are at the end of the last row, the file was cut short (interrupted upload or export).
+        """
+        nulls = sum(num_df.null_count().row(0))
+        nans = sum(v or 0 for v in num_df.select(pl.all().is_nan().sum()).row(0))
+        if nulls + nans == 0:
+            return None
+
+        def row_name(i: int) -> str:
+            name = genes[i] if i < len(genes) else ""
+            return name if name and name != "__unknown" else f"row {i + 1}"
+
+        n_rows, n_cols = num_df.height, num_df.width
+        last = num_df.row(n_rows - 1)
+        trailing = 0
+        for v in reversed(last):
+            if v is not None:
+                break
+            trailing += 1
+        if nans == 0 and 0 < trailing == nulls:
+            return (f"The file looks cut short: its last row ({row_name(n_rows - 1)}) has {n_cols - trailing:,} values "
+                    f"where the other rows have {n_cols:,}, and the file holds {n_rows:,} rows. The upload or the "
+                    "export of the file was probably interrupted. Upload the complete file again.")
+
+        missing = [pl.col(c).is_null() | pl.col(c).fill_null(0).is_nan() for c in num_df.columns]
+        row_mask = num_df.select(pl.any_horizontal(missing)).to_series()
+        first_row = int(row_mask.arg_true()[0])
+        first_col = next(j for j, v in enumerate(num_df.row(first_row)) if v is None or v != v)
+        return (f"The matrix has {nulls + nans:,} empty or NaN values in {int(row_mask.sum()):,} rows (first: row "
+                f"{row_name(first_row)}, column {cells[first_col]}). Every value must be a number: fill the empty "
+                "values (for example with 0) and upload the file again.")
 
     @staticmethod
     def parse(args, file_path: str, out_dir: Path, gene_db: MapGene, loom: LoomFile, result):
