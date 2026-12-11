@@ -47,6 +47,17 @@ python -m pip install --no-cache-dir --upgrade leidenalg==0.10.2 texttable==1.7.
 # TODO Would make sense to create a requirements.txt
 # Removed MulticoreTSNE==0.1. Replaced by sklearn.manifold.TSNE
 
+# zarr-python 3 reads AnnData-Zarr uploads (.zarr.zip, Zarr format 2 or 3) and is used by asap_web's scFAIR extractor.
+# It sits outside site-packages: anndata 0.11.1 imports zarr whenever it can find it and expects the zarr 2 API, so a
+# zarr 3 in site-packages breaks "import anndata" and scanpy. Scripts that read Zarr add $ASAP_ZARR_PATH to sys.path
+# (python/anndata_store.py). zarr 3.1 also needs numpy>=2.0, packaging>=22 and typing-extensions>=4.12, pinned above.
+ENV ASAP_ZARR_PATH=/opt/zarr3
+RUN python -m pip install --no-cache-dir --no-deps --target /opt/zarr3 zarr==3.1.6 numcodecs==0.16.5 donfig==0.8.1.post1 google-crc32c==1.8.0 pyyaml==6.0.3
+
+# openTSNE (FFT-accelerated t-SNE) runs t-SNE from 100,000 cells (python/tsne_fft.py, called by tsne.v8.py and
+# tsne.v8.R). Its dependencies (numpy, scipy, scikit-learn) are pinned above.
+RUN python -m pip install --no-cache-dir --no-deps openTSNE==1.0.4
+
 # Remove warning message when importing rpy2
 RUN sed -i 's/^_add_warn_reticulate_hook()/#&_/' /usr/local/lib/python3.12/site-packages/rpy2/robjects/robject.py
 

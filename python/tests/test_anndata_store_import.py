@@ -6,7 +6,7 @@ data in an .h5ad file. A MuData file gives the Loom of its RNA modality, with th
 mod['rna'].obs columns as cell metadata and the global plus mod['rna'] embeddings; the global element wins on a name
 clash (reported), and the ATAC modality is not imported (said in the notes).
 
-The Zarr tests need zarr-python (in the asap_run image from v8.12 on, at /opt/zarr3); they are skipped without it.
+The Zarr tests need zarr-python (in the asap_run image at /opt/zarr3, from the v8.11 build of 11 Dec 2026 on); they are skipped without it.
 The fixtures are built here: anndata writes the .h5ad files and the modalities of the .h5mu files, and the Zarr stores
 are copies of the .h5ad file made with zarr.
 """
@@ -397,7 +397,7 @@ class ZarrLayoutTest(unittest.TestCase):
         self.assertIsNone(anndata_store.zarr_zip_layout(str(Fixtures.dir / "anndata.h5ad")))
 
 
-@unittest.skipUnless(_zarr_available(), "zarr-python not installed (asap_run images before v8.12)")
+@unittest.skipUnless(_zarr_available(), "zarr-python not installed (asap_run images built before 11 Dec 2026)")
 class ZarrStoreTest(LoomComparison, unittest.TestCase):
     def test_layout_root_and_folder(self) -> None:
         self.assertEqual(anndata_store.zarr_zip_layout(str(Fixtures.dir / "anndata_v2.zarr.zip")),
