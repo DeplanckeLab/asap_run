@@ -152,15 +152,12 @@ public class ModuleScore
 		ArrayList<Long> ctrl_use_format = new ArrayList<Long>();
 		for(Integer c:ctrl_use) ctrl_use_format.add(c.longValue());
 		
-		// Recuperate subMatrices from Loom file
+		// Mean expression of the selected genes and of the control genes in each cell, computed while the dataset is read
+		// (same values as Utils.colMeans of the rows, without holding them: at 1 million cells they exceeded the heap)
 		loom = new LoomFile("r", Parameters.loomFile);
-		float[][] features_subset = loom.readRows(selection, Parameters.metaForComputation);
-		float[][] ctrl_subset = loom.readRows(ctrl_use_format, Parameters.metaForComputation);	
+		float[] features_scores = loom.colMeansOfRows(selection, Parameters.metaForComputation);
+		float[] ctrl_scores = loom.colMeansOfRows(ctrl_use_format, Parameters.metaForComputation);
 		loom.close();
-		
-		// TODO ColMeans could be done directly in readRows (not storing the submatrices)
-		float[] features_scores = Utils.colMeans(features_subset);
-		float[] ctrl_scores = Utils.colMeans(ctrl_subset);
 		
 		float[] res = new float[features_scores.length];
 		for (int i = 0; i < res.length; i++) res[i] = features_scores[i] - ctrl_scores[i];

@@ -775,7 +775,54 @@ public class LoomFile
 
 			// Note: For the last row, block.length will be < blockSize[0]
 		}
-		
+
+		return res;
+	}
+
+	/**
+	 * Column means of the given rows of a genes x cells dataset: the same float sums, in the same order, as
+	 * Utils.colMeans(readRows(indexes, dataset)), without holding the rows. The dataset is read by bands of chunk rows
+	 * and pieces of whole chunk columns (about 64 MB each), so memory does not grow with the number of cells
+	 * (readRows needs 4 bytes x rows x cells, over 20 GB for a few thousand rows at 1 million cells).
+	 */
+	public float[] colMeansOfRows(ArrayList<Long> indexes, String dataset)
+	{
+		if(indexes == null || indexes.isEmpty()) return null;
+		if(this.handle == null) new ErrorJSON("Please open the Loom file first");
+		if(!this.exists(dataset)) new ErrorJSON("This dataset does not exist in the Loom file: " + dataset);
+		TreeSet<Long> unique = new TreeSet<Long>(indexes); // sorted, as the rows of readRows
+		long[] dim = this.getDimensions(dataset);
+		int nCells = (int)dim[1];
+		int[] chunk = this.getChunkSizes(dataset);
+		int bandRows = (chunk == null) ? 64 : chunk[0];
+		int chunkCols = (chunk == null) ? 64 : chunk[1];
+		int pieceCols = (int)Math.min(nCells, Math.max(chunkCols, (16L * 1024 * 1024 / bandRows) / chunkCols * chunkCols));
+		float[] res = new float[nCells];
+		Iterator<Long> it = unique.iterator();
+		long current = it.next();
+		while(current >= 0)
+		{
+			// Selected rows of the band that holds `current`
+			long r0 = (current / bandRows) * bandRows;
+			int nRows = (int)Math.min(bandRows, dim[0] - r0);
+			ArrayList<Integer> inBand = new ArrayList<Integer>();
+			while(current >= 0 && current < r0 + nRows)
+			{
+				inBand.add((int)(current - r0));
+				current = it.hasNext() ? it.next() : -1;
+			}
+			for(long c0 = 0; c0 < nCells; c0 += pieceCols)
+			{
+				int nCols = (int)Math.min(pieceCols, nCells - c0);
+				float[][] block = this.handle.float32().readMatrixBlockWithOffset(dataset, nRows, nCols, r0, c0);
+				for(int r:inBand)
+				{
+					float[] row = block[r];
+					for(int j = 0; j < nCols; j++) res[(int)c0 + j] += row[j];
+				}
+			}
+		}
+		for(int j = 0; j < nCells; j++) res[j] = res[j] / indexes.size(); // as colMeans: divided by the number of rows asked
 		return res;
 	}
 	
