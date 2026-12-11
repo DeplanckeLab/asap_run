@@ -18,12 +18,19 @@
 #   5. Run the integration method; for corrected methods store the embedding under /col_attrs/.
 #   6. Write a new LOOM file and emit a minimal output.json.
 #
+# Memory: harmony and uncorrected keep the merged counts on disk (BPCells matrix in a temporary folder of the run
+# directory) and hold only the log-normalized variable genes in RAM, so they scale to about a million cells (harmony on
+# synthetic data, 30,000 genes: 2 x 100k cells in 18 min and 4 GB, against 59 min and 37 GB with the whole matrix in RAM;
+# 1.07 million cells in 79 min and 12 GB, half of it writing the output matrix). The result is the same (same matrix and
+# variable genes; PCs equal up to sign, harmony components correlated at 0.99 or more). cca and rpca need every cell in memory (CCA compares
+# every cell of one batch with every cell of the other) and stop above IN_MEMORY_MAX_CELLS cells.
+#
 # The output LOOM is meant to be re-parsed by parse.v8.py, which recomputes all
 # heavy statistics and transfers the metadata we wrote. This script does NOT
 # compute those stats.
 #
 # Required packages: hdf5r, optparse, jsonlite, Matrix, Seurat
-#   + harmony (for --method harmony)
+#   + BPCells (harmony, uncorrected) + harmony (for --method harmony)
 # Seurat v5 IntegrateLayers is used for --method cca / rpca.
 
 ## ── Phase 0: HELP ─────────────────────────────────────────────────────────────
@@ -67,7 +74,14 @@ if (length(argv) == 0 || "--help" %in% argv || "-h" %in% argv) { cat(HELP_TEXT);
 
 suppressPackageStartupMessages({ library(optparse); library(jsonlite) })
 
+# Temporary folders (on-disk BPCells matrices) removed on exit, including on error.
+tmp_dirs <- new.env(parent = emptyenv()); tmp_dirs$paths <- character(0)
+cleanup_tmp_dirs <- function() { for (d in tmp_dirs$paths) unlink(d, recursive = TRUE); tmp_dirs$paths <- character(0) }
+# An unexpected R error (message already printed) must not leave the temporary matrices behind.
+options(error = function() { cleanup_tmp_dirs(); quit(save = "no", status = 1) })
+
 ErrorJSON <- function(message, output_path = NULL) {
+  cleanup_tmp_dirs()
   payload  <- list(displayed_error = message)
   json_str <- toJSON(payload, auto_unbox = TRUE)
   if (!is.null(output_path)) writeLines(json_str, con = output_path) else cat(json_str, "\n")
@@ -79,6 +93,13 @@ LOOM_CHUNK_GENES <- 1024L
 LOOM_CHUNK_CELLS <- 1024L
 LOOM_GZIP_LEVEL  <- 4L
 VALID_METHODS    <- c("harmony", "cca", "rpca", "uncorrected")
+# harmony and uncorrected keep the merged counts on disk (BPCells); cca and rpca need them in RAM.
+ON_DISK_METHODS  <- c("harmony", "uncorrected")
+# cca / rpca above this many cells: refused (RAM; CCA builds a dense cells x cells matrix between batches).
+IN_MEMORY_MAX_CELLS <- 200000L
+# Cells read per block from an input Loom, and blocks written per temporary BPCells part.
+READ_BLOCK_CELLS     <- 2048L
+BLOCKS_PER_BP_PART   <- 8L
 
 # Canonical paths this script writes itself; never auto-transferred from inputs.
 CANONICAL_COL <- c("CellID", "_StableID", "_OrigFile", "_Batch")
@@ -187,6 +208,11 @@ seurat_version <- tryCatch(as.character(packageVersion("Seurat")), error = funct
 # Seurat v5 IntegrateLayers (cca/rpca) exports data objects to future workers; the
 # default 500 MiB cap is easily exceeded on real datasets. Lift it generously.
 options(future.globals.maxSize = 16 * 1024^3)   # 16 GiB
+use_on_disk <- args$method %in% ON_DISK_METHODS
+if (use_on_disk) {
+  if (!requireNamespace("BPCells", quietly = TRUE)) ErrorJSON("BPCells not installed (needed by --method harmony / uncorrected).")
+  suppressPackageStartupMessages(library(BPCells))
+}
 if (args$method == "harmony") {
   if (!requireNamespace("harmony", quietly = TRUE)) ErrorJSON("harmony not installed. Use: install.packages('harmony')")
   suppressPackageStartupMessages(library(harmony))
@@ -321,6 +347,39 @@ read_matrix_subset <- function(loom_path, keep_idx, sum_map = NULL) {
   do.call(rbind, parts)
 }
 
+# Same reading as read_matrix_subset (cell blocks, keep_idx, sum_map), written as genes x cells BPCells matrices on disk
+# instead of kept in RAM: one part folder per BLOCKS_PER_BP_PART blocks. A part holding only whole non-negative values is
+# stored as uint32 (bit-packed, about 1.4 bytes per non-zero), any other as float. Returns the part folders.
+count_state <- new.env(parent = emptyenv()); count_state$all_counts <- TRUE
+read_matrix_to_bpcells <- function(loom_path, keep_idx, sum_map, gene_names, cell_names, part_prefix) {
+  h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
+  ds <- h5[["matrix"]]
+  nc <- as.integer(ds$dims[1])
+  n_blk <- ceiling(nc / READ_BLOCK_CELLS)
+  pending <- list(); part_dirs <- character(0)
+  flush_part <- function(b) {
+    m <- do.call(cbind, pending)
+    is_count <- length(m@x) == 0L || (all(m@x >= 0) && all(m@x == round(m@x)))
+    if (!is_count) count_state$all_counts <- FALSE
+    d <- paste0(part_prefix, sprintf("_%05d", b))
+    BPCells::write_matrix_dir(BPCells::convert_matrix_type(methods::as(m, "IterableMatrix"), if (is_count) "uint32_t" else "float"),
+                              d, overwrite = TRUE)
+    part_dirs <<- c(part_dirs, d)
+    pending <<- list()
+  }
+  for (b in seq_len(n_blk)) {
+    r0 <- (b - 1L) * READ_BLOCK_CELLS + 1L
+    r1 <- min(b * READ_BLOCK_CELLS, nc)
+    x <- Matrix::Matrix(ds[r0:r1, ][, keep_idx, drop = FALSE], sparse = TRUE)   # cells x genes
+    if (!is.null(sum_map)) x <- x %*% sum_map
+    x <- methods::as(Matrix::t(x), "CsparseMatrix")                             # genes x cells
+    dimnames(x) <- list(gene_names, cell_names[r0:r1])
+    pending[[length(pending) + 1L]] <- x
+    if (length(pending) == BLOCKS_PER_BP_PART || b == n_blk) flush_part(b)
+  }
+  part_dirs
+}
+
 headers <- lapply(input_loom_list, read_loom_header)
 
 ## ── Common-gene intersection ────────────────────────────────────────────────
@@ -352,6 +411,11 @@ for (h in headers) {
 if (length(common) == 0) ErrorJSON("No common Ensembl gene IDs across input LOOM files.")
 n_genes <- length(common)
 n_cells <- sum(vapply(headers, function(h) h$n_cells, integer(1)))
+if (!use_on_disk && n_cells > IN_MEMORY_MAX_CELLS)
+  ErrorJSON(paste0(toupper(args$method), " integration is limited to ", format(IN_MEMORY_MAX_CELLS, big.mark = ","),
+                   " cells and the selected projects have ", format(n_cells, big.mark = ","), ": it holds every cell in ",
+                   "memory, and CCA compares every cell of one batch with every cell of the other. Use Harmony, which ",
+                   "handles about a million cells, or integrate fewer cells, for example by filtering the projects first."))
 common_unknown   <- startsWith(common, "U:")
 common_accession <- ifelse(common_unknown, "__unknown", substring(common, 3L))
 
@@ -405,6 +469,19 @@ batch_labels    <- character(n_cells)
 orig_genes_kept <- NULL
 keep_idx_first  <- NULL
 blocks_cxg      <- vector("list", length(headers))
+bp_part_dirs    <- character(0)
+# Seurat rewrites underscores in feature/cell names to '-' and would warn on each.
+# Pre-sanitize to avoid the warning flood. Cell IDs are made unique (suffixed
+# with _ASAP_<i>); make.unique on genes tells the kept "__unknown" genes apart.
+safe_genes <- make.unique(gsub("_", "-", as.character(common_accession)))
+bp_root <- NULL
+if (use_on_disk) {
+  # Temporary on-disk matrices next to output.json (the run folder), removed at the end or on error.
+  bp_root <- file.path(if (!is.null(out_dir)) out_dir else dirname(normalizePath(args$output_path, mustWork = FALSE)),
+                       paste0("_integration_bpcells_", Sys.getpid()))
+  unlink(bp_root, recursive = TRUE); dir.create(bp_root, recursive = TRUE)
+  tmp_dirs$paths <- c(tmp_dirs$paths, bp_root)
+}
 
 for (i in seq_along(headers)) {
   h   <- headers[[i]]
@@ -413,8 +490,15 @@ for (i in seq_along(headers)) {
   if (any(is.na(keep_idx))) ErrorJSON(paste0("Gene reordering mismatch in '", h$loom_path, "'."))
   if (is.null(keep_idx_first)) keep_idx_first <- keep_idx
 
-  blocks_cxg[[i]] <- tryCatch(read_matrix_subset(h$loom_path, h$read_idx, h$sum_map),
-                              error = function(e) ErrorJSON(paste0("Failed to read /matrix from '", h$loom_path, "': ", conditionMessage(e))))
+  if (use_on_disk) {
+    bp_part_dirs <- c(bp_part_dirs, tryCatch(
+      read_matrix_to_bpcells(h$loom_path, h$read_idx, h$sum_map, safe_genes,
+                             gsub("_", "-", paste0(h$cell_ids, "_ASAP_", i)), file.path(bp_root, sprintf("part_%03d", i))),
+      error = function(e) ErrorJSON(paste0("Failed to read /matrix from '", h$loom_path, "': ", conditionMessage(e)))))
+  } else {
+    blocks_cxg[[i]] <- tryCatch(read_matrix_subset(h$loom_path, h$read_idx, h$sum_map),
+                                error = function(e) ErrorJSON(paste0("Failed to read /matrix from '", h$loom_path, "': ", conditionMessage(e))))
+  }
   cell_offsets[i + 1L] <- cell_offsets[i] + h$n_cells
   if (is.null(orig_genes_kept)) orig_genes_kept <- h$original_genes[keep_idx]
 
@@ -434,21 +518,31 @@ for (i in seq_along(headers)) {
   }
 }
 
-X_cxg <- do.call(rbind, blocks_cxg)
-if (nrow(X_cxg) != n_cells || ncol(X_cxg) != n_genes)
-  ErrorJSON(paste0("Concatenation shape mismatch: ", nrow(X_cxg), " x ", ncol(X_cxg), " vs ", n_cells, " x ", n_genes, "."))
-rm(blocks_cxg); invisible(gc(verbose = FALSE))
-
-counts_gxc <- methods::as(Matrix::t(X_cxg), "CsparseMatrix")   # genes x cells, dgCMatrix (Seurat expects CSC)
-# Seurat rewrites underscores in feature/cell names to '-' and would warn on each.
-# Pre-sanitize to avoid the warning flood. Cell IDs are already unique (suffixed
-# with _ASAP_<i>); make.unique on genes tells the kept "__unknown" genes apart.
 safe_cells <- gsub("_", "-", cell_ids_all)
-safe_genes <- make.unique(gsub("_", "-", as.character(common_accession)))
-rownames(counts_gxc) <- safe_genes
-colnames(counts_gxc) <- safe_cells
-# counts_gxc holds the same values: free the cells x genes copy (one full sparse matrix, ~12 bytes per non-zero)
-rm(X_cxg); invisible(gc(verbose = FALSE))
+counts_gxc <- NULL   # genes x cells counts in RAM (cca / rpca)
+counts_bp  <- NULL   # genes x cells counts on disk (harmony / uncorrected)
+if (use_on_disk) {
+  # One on-disk matrix for all cells. Parts are uint32 when they hold counts; if any part does not, all are read as float.
+  parts <- lapply(bp_part_dirs, BPCells::open_matrix_dir)
+  target_type <- if (count_state$all_counts) "uint32_t" else "float"
+  parts <- lapply(parts, function(m) if (BPCells::matrix_type(m) == target_type) m else BPCells::convert_matrix_type(m, target_type))
+  merged_dir <- file.path(bp_root, "merged")
+  BPCells::write_matrix_dir(do.call(cbind, parts), merged_dir, overwrite = TRUE)
+  rm(parts); unlink(bp_part_dirs, recursive = TRUE); invisible(gc(verbose = FALSE))
+  counts_bp <- BPCells::open_matrix_dir(merged_dir)
+  if (nrow(counts_bp) != n_genes || ncol(counts_bp) != n_cells || !identical(colnames(counts_bp), safe_cells))
+    ErrorJSON(paste0("Concatenation shape mismatch: ", nrow(counts_bp), " x ", ncol(counts_bp), " vs ", n_genes, " x ", n_cells, "."))
+} else {
+  X_cxg <- do.call(rbind, blocks_cxg)
+  if (nrow(X_cxg) != n_cells || ncol(X_cxg) != n_genes)
+    ErrorJSON(paste0("Concatenation shape mismatch: ", nrow(X_cxg), " x ", ncol(X_cxg), " vs ", n_cells, " x ", n_genes, "."))
+  rm(blocks_cxg); invisible(gc(verbose = FALSE))
+  counts_gxc <- methods::as(Matrix::t(X_cxg), "CsparseMatrix")   # genes x cells, dgCMatrix (Seurat expects CSC)
+  rownames(counts_gxc) <- safe_genes
+  colnames(counts_gxc) <- safe_cells
+  # counts_gxc holds the same values: free the cells x genes copy (one full sparse matrix, ~12 bytes per non-zero)
+  rm(X_cxg); invisible(gc(verbose = FALSE))
+}
 
 ## ── Run integration ──────────────────────────────────────────────────────────
 
@@ -480,12 +574,20 @@ invisible(if (args$method == "uncorrected") {
   embedding_path <- "/matrix"   # no low-dimensional embedding; advertise raw integrated matrix in JSON
   NULL   # no integration; matrix is written as-is below
 } else if (args$method == "harmony") {
-  seurat <- build_seurat(counts_gxc, batch_labels)
-  seurat <- capture_warnings(NormalizeData(seurat, normalization.method = "LogNormalize", scale.factor = 1e4, verbose = FALSE))
-  seurat <- capture_warnings(FindVariableFeatures(seurat, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
-  # Scale only the genes RunPCA uses. Scaling all genes built a dense genes x cells matrix (8 bytes per value: about
-  # 140 GB for 16,000 genes x 1 million cells) and the process was killed without output; the PCA is the same.
-  seurat <- capture_warnings(ScaleData(seurat, features = VariableFeatures(seurat), verbose = FALSE))
+  # Counts stay on disk: NormalizeData is lazy and FindVariableFeatures (vst) streams over them. Only the log-normalized
+  # variable genes are then held in RAM (genes x cells, about 4 GB for 2,000 genes x 1 million cells), so that the PCA
+  # does not re-read the disk at each iteration (BPCells advice). ScaleData only the genes RunPCA uses (scaling all
+  # genes would be a dense genes x cells matrix); ScaleData and RunPCA (BPCells svds) work on that matrix lazily.
+  full <- build_seurat(counts_bp, batch_labels)
+  full <- capture_warnings(NormalizeData(full, normalization.method = "LogNormalize", scale.factor = 1e4, verbose = FALSE))
+  full <- capture_warnings(FindVariableFeatures(full, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
+  hvg  <- VariableFeatures(full)
+  hvg_data <- BPCells::write_matrix_memory(LayerData(full, layer = "data")[hvg, ], compress = FALSE)
+  rm(full); invisible(gc(verbose = FALSE))
+  seurat <- build_seurat(hvg_data, batch_labels)
+  LayerData(seurat, layer = "data") <- hvg_data
+  VariableFeatures(seurat) <- hvg
+  seurat <- capture_warnings(ScaleData(seurat, features = hvg, verbose = FALSE))
   n_pcs_used <- capped_npcs(seurat)
   seurat <- capture_warnings(RunPCA(seurat, features = VariableFeatures(seurat), npcs = n_pcs_used, verbose = FALSE))
   if (!is.null(args$convergence_plot)) {
@@ -533,6 +635,9 @@ reorder_emb <- function(emb) {
 }
 pca_emb   <- reorder_emb(pca_emb)
 embedding <- reorder_emb(embedding)
+# The embeddings are extracted: free the Seurat object (normalized variable genes, PCA) before the long matrix write.
+suppressWarnings(rm(list = intersect(c("seurat", "hvg_data"), ls())))
+invisible(gc(verbose = FALSE))
 
 ## ── Write output LOOM via hdf5r ──────────────────────────────────────────────
 
@@ -559,7 +664,8 @@ write_dataset <- function(h5, path, data) {
 }
 
 # Matrix: write dense (n_genes x n_cells) in cell blocks; hdf5r reverses dims on write.
-# counts_gxc is genes x cells (CSC): a block of cells is a cheap column slice, transposed to cells x genes for hdf5r.
+# counts_gxc is genes x cells (CSC dgCMatrix in RAM, or BPCells on disk): a block of cells is a column slice, transposed
+# to cells x genes for hdf5r. Only one block is dense in RAM at a time.
 write_matrix <- function(h5, counts_gxc, n_cells, n_genes) {
   chunk_g <- min(n_genes, LOOM_CHUNK_GENES); chunk_c <- min(n_cells, LOOM_CHUNK_CELLS)
   space <- H5S$new("simple", dims = c(n_cells, n_genes), maxdims = c(n_cells, n_genes))
@@ -630,8 +736,9 @@ if (!is.null(pca_emb))   write_dataset(h5_out, "/col_attrs/_pca", t(pca_emb))
 if (!is.null(embedding)) write_dataset(h5_out, embedding_path, t(embedding))
 
 # Matrix
-write_matrix(h5_out, counts_gxc, n_cells, n_genes)
+write_matrix(h5_out, if (use_on_disk) counts_bp else counts_gxc, n_cells, n_genes)
 invisible(h5_out$close_all())
+cleanup_tmp_dirs()
 
 ## ── Minimal JSON ──────────────────────────────────────────────────────────────
 
