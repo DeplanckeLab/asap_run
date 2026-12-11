@@ -10,6 +10,9 @@ import argparse
 import json
 import sys
 import struct
+import threading
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 import h5py
 import numpy as np
 from pathlib import Path
@@ -84,6 +87,87 @@ def _read_vector(f: h5py.File, path: str) -> Optional[list]:
     raw = f[path][()]
     arr = np.asarray(raw).ravel()
     return [_decode(v) if isinstance(v, (bytes, np.bytes_)) else v for v in arr]
+
+
+# Reading the selected genes: a gzip loom is chunked 1024 x 1024 (genes x cells), so a gene set spread over the genome
+# touches every chunk of a 1M-cell loom. Each chunk holding a selected gene and a selected cell is read once and
+# inflated in a worker thread (zlib releases the GIL; h5py's own reads would run one at a time).
+READ_THREADS_MAX = 16
+# HDF5 calls from the reader threads, one at a time: h5py's own global lock (phil), which every h5py call takes. With a
+# separate lock, read_direct_chunk could run during another thread's h5py call and fail now and then (agent A,
+# FINDINGS.md 11:36). The threads call nothing else from h5py: the geometry is read beforehand.
+try:
+    from h5py._objects import phil as _H5_LOCK
+except ImportError:  # pragma: no cover
+    _H5_LOCK = threading.RLock()
+
+
+def _read_threads() -> int:
+    """CPUs this process may run on (Slurm/taskset), capped by OMP_NUM_THREADS and READ_THREADS_MAX."""
+    n = _os.environ.get("OMP_NUM_THREADS", "").strip()
+    cpus = len(_os.sched_getaffinity(0)) if hasattr(_os, "sched_getaffinity") else (_os.cpu_count() or 1)
+    return max(1, min(cpus, int(n) if n.isdigit() else cpus, READ_THREADS_MAX))
+
+
+def _chunk_decoder(ds: h5py.Dataset):
+    """Read one stored chunk and inflate it outside the HDF5 filter pipeline: zlib releases the GIL, so threads
+    decompress in parallel. None when the dataset uses other filters (blocks are then read with h5py slicing).
+    Same as hvg.v8.py's _chunk_decoder, with agent A's locking fix (a stored chunk that cannot be read raises)."""
+    if ds.chunks is None or ds.dtype.kind not in "fiu" or ds.dtype.byteorder == ">":
+        return None
+    dcpl = ds.id.get_create_plist()
+    filters = [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
+    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
+        return None
+    dsid, shape, dtype, fill = ds.id, ds.chunks, ds.dtype, ds.fillvalue
+    nbytes = int(np.prod(shape)) * dtype.itemsize
+    def decode(offset):
+        with _H5_LOCK:
+            try:
+                mask, raw = dsid.read_direct_chunk(offset)
+            except Exception:
+                if dsid.get_chunk_info_by_coord(offset).byte_offset is not None:
+                    raise  # a stored chunk that could not be read: never replace it by the fill value
+                raw = None  # chunk never written: fill value
+        if raw is None:
+            return np.full(shape, fill, dtype=dtype)
+        if filters and not mask & 1:
+            raw = zlib.decompress(raw, bufsize=nbytes)  # one output buffer: the GIL is released once
+        return np.frombuffer(raw, dtype=dtype).reshape(shape)
+    return decode
+
+
+def _read_selected(ds: h5py.Dataset, rows, cols, n_threads: int) -> np.ndarray:
+    """ds[rows, :].astype(np.float32)[:, cols] for a genes x cells dataset (rows and cols sorted, unique), reading
+    only the chunks that hold a selected gene and a selected cell."""
+    rows = np.asarray(rows, dtype=np.intp)
+    cols = np.asarray(cols, dtype=np.intp)
+    if ds.chunks is None:  # contiguous storage: h5py reads only the selected rows
+        return ds[list(rows), :].astype(np.float32)[:, cols]
+    n0, n1 = int(ds.shape[0]), int(ds.shape[1])
+    ch_r, ch_c = int(ds.chunks[0]), int(ds.chunks[1])
+    decode = _chunk_decoder(ds)
+    # (chunk start, output positions, positions inside the chunk) per chunk row / chunk column that is needed
+    bands = [(int(b) * ch_r, pos, rows[pos] - int(b) * ch_r)
+             for b in np.unique(rows // ch_r) for pos in [np.flatnonzero(rows // ch_r == b)]]
+    blocks = [(int(k) * ch_c, pos, cols[pos] - int(k) * ch_c)
+              for k in np.unique(cols // ch_c) for pos in [np.flatnonzero(cols // ch_c == k)]]
+    out = np.empty((rows.size, cols.size), dtype=np.float32)
+
+    def task(block):
+        k0, out_cols, in_cols = block
+        for b0, out_rows, in_rows in bands:
+            if decode is not None:
+                chunk = decode((b0, k0))
+            else:
+                with _H5_LOCK:
+                    chunk = ds[b0:min(b0 + ch_r, n0), k0:min(k0 + ch_c, n1)]
+            out[np.ix_(out_rows, out_cols)] = chunk[np.ix_(in_rows, in_cols)]
+
+    with ThreadPoolExecutor(max(1, min(n_threads, len(blocks)))) as ex:
+        for _ in ex.map(task, blocks):
+            pass
+    return out
 
 
 def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600):
@@ -347,23 +431,9 @@ def run(args):
         if column_mode == "group" and group_values is None:
             ErrorJSON("Group-means mode requires a grouping metadata.", output_json_path)
 
-        # Read the selected gene rows across all cells (subset columns later).
-        if genes_first:
-            sub = node[gene_rows, :].astype(np.float32)
-        else:
-            sub = node[:, gene_rows].astype(np.float32).T
-        # sub: (n_selected_genes x n_cells)
-
+        # Cells to read (ascending): every selected cell for group means, the seeded subsample for single cells.
         if column_mode == "group":
-            groups = sorted({str(group_values[i]) for i in base_cells})
-            col_labels = groups
-            group_members = {g: [i for i in base_cells if str(group_values[i]) == g] for g in groups}
-            cols_matrix = np.empty((sub.shape[0], len(groups)), dtype=np.float32)
-            for gi, g in enumerate(groups):
-                members = group_members[g]
-                block = sub[:, members]
-                cols_matrix[:, gi] = np.nanmean(block, axis=1) if block.shape[1] > 0 else np.nan
-            column_units = [group_members[g] for g in groups]  # cell indices per column
+            read_cells = base_cells
         else:
             sel = base_cells
             if len(sel) > max_cells:
@@ -372,9 +442,15 @@ def run(args):
                 chosen.sort()
                 sel = [base_cells[i] for i in chosen]
                 warnings.append(f"Subsampled {len(base_cells)} cells to {max_cells} (seed {seed}).")
-            cols_matrix = sub[:, sel]
+            read_cells = sel
             col_labels = [cell_ids[i] for i in sel]
             column_units = [[i] for i in sel]
+
+        # sub: (n_selected_genes x len(read_cells))
+        if genes_first:
+            sub = _read_selected(node, gene_rows, read_cells, _read_threads())
+        else:
+            sub = node[:, gene_rows].astype(np.float32).T[:, read_cells]
 
         row_labels = _row_labels(gene_rows, symbols, original_genes, gene_ids)
         # Labels are not unique row identifiers: Rails aligns gene annotation tracks on _StableID, and the viewer
@@ -383,6 +459,25 @@ def run(args):
         row_genes = [str(symbols[i]) for i in gene_rows]
         row_original_genes = [str(original_genes[i]) for i in gene_rows]
         row_accessions = [str(accessions[i]) for i in gene_rows]
+
+    if column_mode == "group":
+        cell_values = [str(group_values[i]) for i in base_cells]
+        groups = sorted(set(cell_values))
+        col_labels = groups
+        group_members = {g: [] for g in groups}
+        group_positions = {g: [] for g in groups}  # positions of the members in read_cells (= base_cells)
+        for pos, (i, v) in enumerate(zip(base_cells, cell_values)):
+            group_members[v].append(i)
+            group_positions[v].append(pos)
+        cols_matrix = np.empty((sub.shape[0], len(groups)), dtype=np.float32)
+        for gi, g in enumerate(groups):
+            block = sub[:, group_positions[g]]
+            cols_matrix[:, gi] = np.nanmean(block, axis=1) if block.shape[1] > 0 else np.nan
+        column_units = [group_members[g] for g in groups]  # cell indices per column
+    else:
+        # Same column fancy-index copy as before: its memory layout fixes the summation order of the row
+        # z-score below, so the output stays bit-identical.
+        cols_matrix = sub[:, np.arange(sub.shape[1])]
 
     # Value transform (genes x cols).
     M = cols_matrix.astype(np.float64)

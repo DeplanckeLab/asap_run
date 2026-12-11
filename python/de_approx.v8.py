@@ -831,9 +831,7 @@ def _blocked_detection_and_means(
     scale32 = None if scale is None else np.asarray(scale, dtype=np.float32).ravel()
 
     t0 = time.perf_counter() if _perf_enabled() else 0.0
-    for g0 in range(0, n_genes, gblock):
-        g1 = min(n_genes, g0 + gblock)
-        block = np.asarray(matrix[g0:g1, :], dtype=np.float32, order="C")
+    for g0, g1, block in de_stream.iter_gene_blocks(matrix, gblock):  # chunk-aligned reads, the next one in the background
         det[:, g0:g1] = ((block > DETECTION_THRESHOLD).astype(np.float32) @ M).T
         if scale32 is not None:
             block = block * scale32

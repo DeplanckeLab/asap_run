@@ -77,6 +77,14 @@ DE_ID_HEADERS: Final[list[str]] = ["ensembl_id", "gene_name", "stable_id"]
 DE_METADATA_HEADERS_PAIRWISE: Final[list[str]] = DE_ID_HEADERS + DE_HEADERS
 DE_METADATA_HEADERS_ALL_MARKERS: Final[list[str]] = [FIND_ALL_MARKERS_GROUP_HEADER] + DE_ID_HEADERS + DE_HEADERS_FIND_ALL
 
+## Streamed methods
+# wilcoxon / t_test / t_test_overestim_var on a dense loom dataset never load the matrix, at any size: the statistics
+# are streamed over the gene-chunked copy that de_approx.v8.py also uses (<loom>.chunked_by_gene.loom, built once per
+# matrix), with the same formulas as scanpy's rank_genes_groups.
+STREAM_METHODS: Final[set] = {"wilcoxon", "t-test", "t-test_overestim_var"}
+# Tie correction of the Wilcoxon z-score (scanpy tie_correct=True). Single-cell data are mostly zeros, one big tie.
+WILCOXON_TIE_CORRECT: Final[bool] = True
+
 ## Error handling
 class ErrorJSON(Exception):
     """
@@ -758,7 +766,7 @@ def run_scanpy_method(
     # scanpy's LFC = log2((expm1(mean_g1) + 1e-9) / (expm1(mean_g2) + 1e-9)) on the log1p-scale means, i.e. it assumes log1p (natural log) input.
     with warnings.catch_warnings(): # PerformanceWarning: DataFrame is highly fragmented. [...]
         warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning, module="scanpy")
-        sc.tl.rank_genes_groups(adata, groupby="group", groups=["1"], reference="2", method=method, use_raw=False, n_genes=n_genes)
+        sc.tl.rank_genes_groups(adata, groupby="group", groups=["1"], reference="2", method=method, use_raw=False, n_genes=n_genes, tie_correct=WILCOXON_TIE_CORRECT)
 
     res          = adata.uns["rank_genes_groups"]
     result_genes = np.array(res["names"]["1"])
@@ -821,7 +829,7 @@ def run_scanpy_all_markers(
     # Single pass: all groups vs. rest simultaneously
     with warnings.catch_warnings(): # PerformanceWarning: DataFrame is highly fragmented. [...]
         warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning, module="scanpy")
-        sc.tl.rank_genes_groups(adata, groupby="group", reference="rest", method=method, use_raw=False, n_genes=n_genes)
+        sc.tl.rank_genes_groups(adata, groupby="group", reference="rest", method=method, use_raw=False, n_genes=n_genes, tie_correct=WILCOXON_TIE_CORRECT)
 
     res = adata.uns["rank_genes_groups"]
 
@@ -931,6 +939,198 @@ def run_deseq2_all_markers(
 
     return results
 
+## Streaming runners (wilcoxon / t-tests on a dense loom dataset)
+# The matrix is never loaded: one pass over the gene-chunked sidecar gives, per gene and per group of cells, the rank
+# sum (zeros ranked once as one tie block), the tie term, the sums of the tested values and of their squares, the sum
+# of the input values and the number of expressing cells (de_t_test_approx_stream.group_stats_stream). The tests below
+# then apply scanpy's rank_genes_groups formulas to these sums, so the results equal run_scanpy_method /
+# run_scanpy_all_markers up to float rounding (summation order).
+class StreamInput:
+    """The loom matrix to stream, and the loom columns of the cells analysed (after cell universe and preview)."""
+
+    def __init__(self, loom_path: str, input_dataset: str, n_cells_full: int):
+        self.loom_path = loom_path
+        self.input_dataset = input_dataset
+        self.n_cells_full = int(n_cells_full)
+        self.active_idx = np.arange(self.n_cells_full, dtype=np.intp)
+
+    def code_vector(self, local_codes: np.ndarray) -> np.ndarray:
+        """Per-cell codes of the analysed cells (-1 = unused) placed on the full loom cell axis."""
+        code = np.full(self.n_cells_full, -1, dtype=np.int32)
+        code[self.active_idx] = np.asarray(local_codes, dtype=np.int32)
+        return code
+
+def _use_stream(node, method: str) -> bool:
+    return method in STREAM_METHODS and isinstance(node, h5py.Dataset) and node.ndim == 2
+
+def _stream_scales_fn(stream_input: StreamInput, is_count: bool):
+    """For count input: per-cell divisor of scanpy normalize_total(target_sum=1e4) (float32 arithmetic, zero sums
+    divided by 1) and the 1e4 / library size factor of the tau means; library sizes as in de_approx streaming."""
+    if not is_count:
+        return None
+    import de_t_test_approx_stream as de_stream
+
+    def scales(matrix):
+        lib = de_stream.library_sizes(stream_input.loom_path, stream_input.input_dataset, matrix, int(matrix.shape[1]))
+        divisor = np.asarray(lib, dtype=np.float32) / np.float32(1e4)
+        divisor = divisor + (divisor == 0)
+        tau_scale = _count_scale_from_library_sizes(lib).astype(np.float32)
+        return divisor, tau_scale
+    return scales
+
+def _scanpy_mean_var(s1: np.ndarray, s2: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """fast_array_utils.stats.mean_var(x, axis=0, correction=1) from the sums of x and of float32 x**2."""
+    mean = s1 / n
+    var = s2 / n - mean ** 2
+    if n != 1:
+        var *= n / (n - 1)
+    return mean, var
+
+def _scanpy_lfc(mean1: np.ndarray, mean2: np.ndarray) -> np.ndarray:
+    """rank_genes_groups log2 fold change on the log1p-scale means, stored as float32 like adata.uns."""
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        lfc = np.log2((np.expm1(mean1) + 1e-9) / (np.expm1(mean2) + 1e-9))
+    return lfc.astype(np.float32).astype(np.float64)
+
+def _scanpy_bh(pvals: np.ndarray) -> np.ndarray:
+    from statsmodels.stats.multitest import multipletests
+    p = np.array(pvals, dtype=np.float64)
+    p[np.isnan(p)] = 1
+    return multipletests(p, alpha=0.05, method="fdr_bh")[1]
+
+def _scanpy_wilcoxon(rank_sum: np.ndarray, tie: np.ndarray, n_active: int, m_active: int, pairwise: bool) -> np.ndarray:
+    """rank_genes_groups Wilcoxon p-values: group of n_active cells against a reference of m_active cells
+    (pairwise) or against the rest (n_cells = n_active + m_active), z-score with the normal approximation."""
+    from scipy import stats
+    n_cells = n_active + m_active
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if WILCOXON_TIE_CORRECT:
+            size = np.float64(n_cells)
+            coef = 1.0 - tie / (size ** 3 - size) if size >= 2 else np.ones_like(tie)
+        else:
+            coef = 1
+        if pairwise:
+            std_dev = np.sqrt(coef * n_active * m_active * (n_active + m_active + 1) / 12.0)
+            scores = (rank_sum - (n_active * ((n_active + m_active + 1) / 2.0))) / std_dev
+        else:
+            std_dev = np.sqrt(coef * n_active * (n_cells - n_active) * (n_cells + 1) / 12.0)
+            scores = (rank_sum - (n_active * (n_cells + 1) / 2.0)) / std_dev
+    scores = np.asarray(scores, dtype=np.float64)
+    scores[np.isnan(scores)] = 0
+    return 2 * stats.distributions.norm.sf(np.abs(scores))
+
+def _scanpy_t_test(mean1, var1, n1: int, mean2, var2, n2: int, method: str) -> np.ndarray:
+    """rank_genes_groups t-test p-values (Welch); t-test_overestim_var uses the group size for the reference too."""
+    from scipy import stats
+    ns_rest = n2 if method == "t-test" else n1
+    with np.errstate(invalid="ignore", divide="ignore"):
+        _, pvals = stats.ttest_ind_from_stats(
+            mean1=mean1, std1=np.sqrt(var1), nobs1=n1, mean2=mean2, std2=np.sqrt(var2), nobs2=ns_rest, equal_var=False,
+        )
+    pvals = np.asarray(pvals, dtype=np.float64)
+    pvals[np.isnan(pvals)] = 1
+    return pvals
+
+def _stream_group_stats(stream_input: StreamInput, code_local: np.ndarray, n_codes: int,
+                        tau_local: np.ndarray, n_tau: int, method: str, is_count: bool) -> dict:
+    import de_t_test_approx_stream as de_stream
+    try:
+        return de_stream.group_stats_stream(
+            stream_input.loom_path,
+            stream_input.input_dataset,
+            stream_input.code_vector(code_local),
+            n_codes,
+            stream_input.code_vector(tau_local),
+            n_tau,
+            ranks=method == "wilcoxon",
+            scales_fn=_stream_scales_fn(stream_input, is_count),
+        )
+    except (ValueError, OSError) as exc:  # OSError: loom still locked after the retry window
+        ErrorJSON(str(exc))
+
+def run_stream_pairwise(
+    stream_input: StreamInput,
+    cell_group: np.ndarray,          # per analysed cell: 1 = group 1, 2 = group 2, 0 = not tested
+    method: str,
+    is_count: bool,
+    group_labels: np.ndarray,        # --group-dataset labels of the analysed cells (tau categories)
+    tau_universe_mask: np.ndarray,
+    tau_scope: str,
+) -> tuple[np.ndarray, ...]:
+    """run_scanpy_method + specificity_metrics_pairwise in one pass: (pvals, padj, lfc, ave_g1, ave_g2, tau, specificity)."""
+    code = np.where(cell_group == 1, 0, np.where(cell_group == 2, 1, -1))
+    if tau_scope == "all-groups":
+        labels = np.asarray(group_labels).astype(str)
+        universe = np.asarray(tau_universe_mask, dtype=bool)
+        tau_cats = sorted({str(v) for v in labels[universe].tolist()})
+        tau_code = np.full(labels.shape[0], -1, dtype=np.int32)
+        for t, cat in enumerate(tau_cats):
+            tau_code[(labels == cat) & universe] = t
+        n_tau = len(tau_cats)
+    else:  # tau over the two compared cell sets
+        tau_code, n_tau = code, 2
+    st = _stream_group_stats(stream_input, code, 2, tau_code, n_tau, method, is_count)
+
+    n1, n2 = int(st["n"][0]), int(st["n"][1])
+    mean1, var1 = _scanpy_mean_var(st["s1"][0], st["s2"][0], n1)
+    mean2, var2 = _scanpy_mean_var(st["s1"][1], st["s2"][1], n2)
+    if method == "wilcoxon":
+        pvals = _scanpy_wilcoxon(st["rank"][0], st["tie"], n1, n2, pairwise=True)
+    else:
+        pvals = _scanpy_t_test(mean1, var1, n1, mean2, var2, n2, method)
+    padj = _scanpy_bh(pvals)
+    lfc = _scanpy_lfc(mean1, mean2)
+    ave_g1 = st["raw"][0] / n1
+    ave_g2 = st["raw"][1] / n2
+
+    specificity = compute_specificity(st["det"][0] / n1, st["det"][1] / n2)
+    n_tau_cells = st["n_tau"].astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        tau_means = st["tau"] / n_tau_cells[:, None]
+    tau = compute_tau(tau_means[n_tau_cells > 0])
+    return pvals, padj, lfc, ave_g1, ave_g2, tau, specificity
+
+def run_stream_all_markers(
+    stream_input: StreamInput,
+    group_labels: np.ndarray,        # group name per analysed cell
+    unique_groups: list[str],
+    method: str,
+    is_count: bool,
+) -> dict[str, tuple[np.ndarray, ...]]:
+    """run_scanpy_all_markers + specificity_metrics_all_markers in one pass: group -> (pvals, padj, lfc, ave_g1,
+    ave_g2, tau, specificity); each group against every other analysed cell."""
+    labels = np.asarray(group_labels).astype(str)
+    code = np.full(labels.shape[0], -1, dtype=np.int32)
+    for k, grp in enumerate(unique_groups):
+        code[labels == str(grp)] = k
+    n_groups = len(unique_groups)
+    st = _stream_group_stats(stream_input, code, n_groups, code, n_groups, method, is_count)
+
+    n_k = st["n"].astype(np.int64)
+    n_cells = int(n_k.sum())
+    s1_all, s2_all, raw_all, det_all = (st[key].sum(axis=0) for key in ("s1", "s2", "raw", "det"))
+    n_per = n_k.astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        tau = compute_tau((st["tau"] / n_per[:, None])[n_per > 0])
+
+    results: dict = {}
+    for k, grp in enumerate(unique_groups):
+        n_g, n_r = int(n_k[k]), n_cells - int(n_k[k])
+        mean_g, var_g = _scanpy_mean_var(st["s1"][k], st["s2"][k], n_g)
+        mean_r, var_r = _scanpy_mean_var(s1_all - st["s1"][k], s2_all - st["s2"][k], n_r)
+        if method == "wilcoxon":
+            pvals = _scanpy_wilcoxon(st["rank"][k], st["tie"], n_g, n_r, pairwise=False)
+        else:
+            pvals = _scanpy_t_test(mean_g, var_g, n_g, mean_r, var_r, n_r, method)
+        padj = _scanpy_bh(pvals)
+        lfc = _scanpy_lfc(mean_g, mean_r)
+        ave_g1 = st["raw"][k] / n_g
+        ave_g2 = (raw_all - st["raw"][k]) / n_r
+        pct_rest = (det_all - st["det"][k]) / n_r if n_r > 0 else np.full(det_all.shape[0], np.nan)
+        specificity = compute_specificity(st["det"][k] / n_g, pct_rest)
+        results[str(grp)] = (pvals, padj, lfc, ave_g1, ave_g2, tau, specificity)
+    return results
+
 ## Core logic
 def run(args: argparse.Namespace) -> None:
     """Core DE logic, called after argument validation."""
@@ -1019,11 +1219,18 @@ def run(args: argparse.Namespace) -> None:
 
     # Open the loom file for reading (close it afterwards to avoid locking during DE)
     with LoomHandler(str(input_path), mode="r") as loom:
-        # Read count matrix from Loom file
-        data_matrix = loom.read_matrix(args.input_dataset)
-        if data_matrix is None:
-            ErrorJSON(f"Input dataset {args.input_dataset!r} does not exist in the Loom file")
-        n_genes, n_cells = data_matrix.shape
+        # Read count matrix from Loom file (STREAM_METHODS on a dense dataset: streamed later)
+        f_in = loom._require_open()
+        stream_input: StreamInput | None = None
+        if args.input_dataset in f_in and _use_stream(f_in[args.input_dataset], method):
+            data_matrix = None
+            n_genes, n_cells = (int(x) for x in f_in[args.input_dataset].shape)
+            stream_input = StreamInput(str(input_path), args.input_dataset, n_cells)
+        else:
+            data_matrix = loom.read_matrix(args.input_dataset)
+            if data_matrix is None:
+                ErrorJSON(f"Input dataset {args.input_dataset!r} does not exist in the Loom file")
+            n_genes, n_cells = data_matrix.shape
 
         # Gene annotations (used for volcano plot and output labeling)
         ens_raw  = loom.read_vector("/row_attrs/Accession")
@@ -1096,13 +1303,16 @@ def run(args: argparse.Namespace) -> None:
                 f"Cell universe filter applied: kept {n_keep} of {n_cells} cells "
                 f"(mode={getattr(args, 'cell_universe_mode', None)!s})."
             )
-            data_matrix = data_matrix[:, universe]
+            if stream_input is not None:
+                stream_input.active_idx = stream_input.active_idx[universe]
+            else:
+                data_matrix = data_matrix[:, universe]
             groups_1 = groups_1[universe]
             if groups_2 is not None:
                 groups_2 = groups_2[universe]
             if batch_data is not None:
                 batch_data = batch_data[universe, :]
-            n_genes, n_cells = data_matrix.shape
+            n_cells = n_keep
             universe = np.ones(n_cells, dtype=bool)
 
         preview_active, preview_fr, preview_seed, preview_min_cells, preview_max_cells = _preview_parse_args(args)
@@ -1113,13 +1323,16 @@ def run(args: argparse.Namespace) -> None:
             )
             if preview_fr is None or preview_fr >= 1.0:
                 cell_idx = _preview_cap_total_cells(cell_idx, preview_max_cells, rng)
-            data_matrix = data_matrix[:, cell_idx]
+            if stream_input is not None:
+                stream_input.active_idx = stream_input.active_idx[cell_idx]
+            else:
+                data_matrix = data_matrix[:, cell_idx]
             groups_1 = groups_1[cell_idx]
             if groups_2 is not None:
                 groups_2 = groups_2[cell_idx]
             if batch_data is not None:
                 batch_data = batch_data[cell_idx, :]
-            n_genes, n_cells = data_matrix.shape
+            n_cells = int(len(cell_idx))
             data_warnings.append(
                 f"Preview subsample enabled: kept {n_cells} cells "
                 f"(cell_fraction={preview_fr!s} min_cells={preview_min_cells} "
@@ -1159,17 +1372,21 @@ def run(args: argparse.Namespace) -> None:
             if cnt < 3:
                 ErrorJSON(f"Group {grp!r} contains only {cnt} cell(s); at least 3 are required.")
 
-        if method == "deseq2":
-            all_results = run_deseq2_all_markers(data_matrix, groups_1, batch_data, batch_names, gene_names)
+        if stream_input is not None:
+            # Tests, tau and specificity from one pass over the gene-chunked sidecar.
+            all_results = run_stream_all_markers(stream_input, groups_1, unique_groups, method, is_count_table)
         else:
-            all_results = run_scanpy_all_markers(data_matrix, groups_1, gene_names, method, is_count=is_count_table)
+            if method == "deseq2":
+                all_results = run_deseq2_all_markers(data_matrix, groups_1, batch_data, batch_names, gene_names)
+            else:
+                all_results = run_scanpy_all_markers(data_matrix, groups_1, gene_names, method, is_count=is_count_table)
 
-        # Tau (one vector for all groups) + per-group specificity, from a single pass over the matrix.
-        tau_all, spec_by_group = specificity_metrics_all_markers(
-            data_matrix, groups_1, unique_groups, is_count=is_count_table
-        )
-        for grp in unique_groups:
-            all_results[grp] = tuple(all_results[grp]) + (tau_all, spec_by_group[grp])
+            # Tau (one vector for all groups) + per-group specificity, from a single pass over the matrix.
+            tau_all, spec_by_group = specificity_metrics_all_markers(
+                data_matrix, groups_1, unique_groups, is_count=is_count_table
+            )
+            for grp in unique_groups:
+                all_results[grp] = tuple(all_results[grp]) + (tau_all, spec_by_group[grp])
 
         # Stack results as (7 * n_groups, n_genes) in DE_HEADERS order
         # [lfc, pvals, fdr, ave_g1, ave_g2, tau, specificity] per group.
@@ -1253,22 +1470,27 @@ def run(args: argparse.Namespace) -> None:
         if group2_size < 3:
             ErrorJSON("Group 2 (all other cells) contains fewer than 3 cells.")
 
-        if method == "deseq2":
-            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_deseq2(data_matrix, cell_group, batch_data, batch_names, gene_names)
+        if stream_input is not None:
+            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2, out_tau, out_spec = run_stream_pairwise(
+                stream_input, cell_group, method, is_count_table, groups_1, cell_group > 0, tau_scope
+            )
         else:
-            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_scanpy_method(data_matrix, cell_group, gene_names, method, is_count=is_count_table)
+            if method == "deseq2":
+                out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_deseq2(data_matrix, cell_group, batch_data, batch_names, gene_names)
+            else:
+                out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_scanpy_method(data_matrix, cell_group, gene_names, method, is_count=is_count_table)
 
-        # Specificity: group 1 vs. the other cells. Tau: across every category of --group-dataset
-        # inside the analysis universe (or across the two compared sets with --tau-scope comparison).
-        out_tau, out_spec = specificity_metrics_pairwise(
-            data_matrix,
-            cell_group == 1,
-            cell_group == 2,
-            group_labels=groups_1,
-            tau_universe_mask=cell_group > 0,
-            tau_scope=tau_scope,
-            is_count=is_count_table,
-        )
+            # Specificity: group 1 vs. the other cells. Tau: across every category of --group-dataset
+            # inside the analysis universe (or across the two compared sets with --tau-scope comparison).
+            out_tau, out_spec = specificity_metrics_pairwise(
+                data_matrix,
+                cell_group == 1,
+                cell_group == 2,
+                group_labels=groups_1,
+                tau_universe_mask=cell_group > 0,
+                tau_scope=tau_scope,
+                is_count=is_count_table,
+            )
 
         data_out = np.vstack([out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec])  # (7, n_genes)
 
@@ -1328,7 +1550,7 @@ def run(args: argparse.Namespace) -> None:
 
         # Keep only assigned cells
         keep_idx        = np.where(cell_group > 0)[0]
-        data_matrix_sub = data_matrix[:, keep_idx]
+        data_matrix_sub = data_matrix[:, keep_idx] if data_matrix is not None else None
         cell_group_sub  = cell_group[keep_idx]
         batch_data_sub  = batch_data[keep_idx] if batch_data is not None else None
 
@@ -1340,24 +1562,29 @@ def run(args: argparse.Namespace) -> None:
         if group2_size < 3:
             ErrorJSON(f"Group 2 ({group2!r}) contains fewer than 3 cells after removing overlapping cells.")
 
-        if method == "deseq2":
-            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_deseq2(data_matrix_sub, cell_group_sub, batch_data_sub, batch_names, gene_names)
+        if stream_input is not None:
+            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2, out_tau, out_spec = run_stream_pairwise(
+                stream_input, cell_group, method, is_count_table, groups_1, universe, tau_scope
+            )
         else:
-            out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_scanpy_method(data_matrix_sub, cell_group_sub, gene_names, method, is_count=is_count_table)
+            if method == "deseq2":
+                out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_deseq2(data_matrix_sub, cell_group_sub, batch_data_sub, batch_names, gene_names)
+            else:
+                out_pvals, out_fdr, out_lfc, ave_g1, ave_g2 = run_scanpy_method(data_matrix_sub, cell_group_sub, gene_names, method, is_count=is_count_table)
 
-        # Specificity: group 1 vs. group 2 (overlapping cells already removed from group 2), i.e. the
-        # exact contrast that was tested. Tau: over all categories of --group-dataset by default, so it
-        # stays comparable between comparisons; use --tau-scope comparison to restrict it to group 1 vs 2.
-        # Computed on the full matrix with full-length masks — equivalent to using the tested subset.
-        out_tau, out_spec = specificity_metrics_pairwise(
-            data_matrix,
-            cell_group == 1,
-            cell_group == 2,
-            group_labels=groups_1,
-            tau_universe_mask=universe,
-            tau_scope=tau_scope,
-            is_count=is_count_table,
-        )
+            # Specificity: group 1 vs. group 2 (overlapping cells already removed from group 2), i.e. the
+            # exact contrast that was tested. Tau: over all categories of --group-dataset by default, so it
+            # stays comparable between comparisons; use --tau-scope comparison to restrict it to group 1 vs 2.
+            # Computed on the full matrix with full-length masks — equivalent to using the tested subset.
+            out_tau, out_spec = specificity_metrics_pairwise(
+                data_matrix,
+                cell_group == 1,
+                cell_group == 2,
+                group_labels=groups_1,
+                tau_universe_mask=universe,
+                tau_scope=tau_scope,
+                is_count=is_count_table,
+            )
 
         data_out = np.vstack([out_lfc, out_pvals, out_fdr, ave_g1, ave_g2, out_tau, out_spec])  # (7, n_genes)
 
@@ -1516,6 +1743,13 @@ Every output table carries two extra columns after the average-expression column
 
 Rows stay sorted by ascending p-value then descending log fold-change; sort by Specificity or Tau
 downstream if you want the marker-first ordering.
+
+Memory
+──────
+wilcoxon, t_test and t_test_overestim_var do not load the matrix: they stream a gene-chunked copy of
+it (<loom>.chunked_by_gene.loom, built once per matrix and shared with de_approx.v8.py), rank only
+the non-zero values of each gene (zeros form one tie block) and apply scanpy's rank_genes_groups
+formulas (Wilcoxon with tie correction) to per-group sums.
 """
 
 ## Entry point
