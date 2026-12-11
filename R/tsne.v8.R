@@ -13,6 +13,8 @@ t-SNE Script — Seurat v5 backend
 
 Reads PCA cell embeddings from a LOOM file, runs Seurat v5 RunTSNE, appends
 t-SNE embeddings directly into the input LOOM file, and writes output.json.
+From 100,000 cells on, runs FFT-accelerated t-SNE (openTSNE, FIt-SNE algorithm,
+through tsne_fft.py next to this script) instead, which computes at most 2 dimensions.
 
 Options:
   -f / --file        Input LOOM file.                                       [required]
@@ -80,6 +82,12 @@ OUTPUT_JSON_NAME <- "output.json"
 CELL_ID_PATH <- "col_attrs/CellID"
 GENE_ID_PATH <- "row_attrs/_StableID"
 
+TSNE_FFT_MIN_CELLS      <- 100000L  # from this many cells on, FFT-accelerated t-SNE (tsne_fft.py), as in tsne.v8.py
+TSNE_FFT_MAX_COMPONENTS <- 2L       # the FFT gradient exists for 1 or 2 dimensions
+# tsne_fft.py sits next to this script (/srv in the image).
+SCRIPT_FILE     <- sub("^--file=", "", grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)[1])
+TSNE_FFT_HELPER <- file.path(dirname(normalizePath(SCRIPT_FILE, mustWork = FALSE)), "tsne_fft.py")
+
 ## CLI
 option_list <- list(
   make_option(c("-f", "--file"),       type = "character", default = NULL,  help = "Input LOOM file. [required]"),
@@ -143,6 +151,31 @@ write_2d_dataset <- function(h5, path, mat, dim1, dim2) {
                            chunk_dims = c(chunk2, chunk1), gzip_level = LOOM_GZIP_LEVEL)
   ds[1:dim2, 1:dim1] <- matrix(as.numeric(t(mat)), nrow = dim2, ncol = dim1)
   invisible(ds$get_storage_size())
+}
+
+## ── FFT-accelerated t-SNE helper ─────────────────────────────────────────────
+# Runs tsne_fft.py (openTSNE) on a float64 file of the embedding (column-major), reads the result back the same way.
+run_fft_tsne <- function(emb, n_components, perplexity, seed, tmp_dir) {
+  in_f  <- tempfile("tsne_fft_in_",  tmpdir = tmp_dir, fileext = ".f64")
+  out_f <- tempfile("tsne_fft_out_", tmpdir = tmp_dir, fileext = ".f64")
+  err_f <- tempfile("tsne_fft_err_", tmpdir = tmp_dir, fileext = ".txt")
+  writeBin(as.vector(emb), in_f, size = 8L, endian = "little")
+  out <- suppressWarnings(system2("python3", c(
+    shQuote(TSNE_FFT_HELPER), "--input", shQuote(in_f), "--n_cells", nrow(emb), "--n_dims", ncol(emb),
+    "--output", shQuote(out_f), "--n_components", n_components, "--perplexity", perplexity,
+    "--random_state", seed, "--learning_rate", "auto", "--initialization", "pca"), stdout = TRUE, stderr = err_f))
+  status <- attr(out, "status")
+  err    <- if (file.exists(err_f)) readLines(err_f, warn = FALSE) else character(0)
+  if (!is.null(status) && status != 0) {
+    unlink(c(in_f, out_f, err_f))
+    ErrorJSON(paste0("FFT-accelerated t-SNE (openTSNE) failed: ", if (length(err)) tail(err, 1) else paste("exit status", status)))
+  }
+  vals <- readBin(out_f, what = "double", n = nrow(emb) * n_components, size = 8L, endian = "little")
+  unlink(c(in_f, out_f, err_f))
+  if (length(vals) != nrow(emb) * n_components)
+    ErrorJSON(paste0("FFT-accelerated t-SNE (openTSNE) returned ", length(vals), " values, expected ", nrow(emb) * n_components, "."))
+  list(embedding      = matrix(vals, nrow = nrow(emb), ncol = n_components),
+       implementation = if (length(out)) tail(out, 1) else "openTSNE")
 }
 
 ## ── Shared warnings + retry helper ───────────────────────────────────────────
@@ -239,29 +272,52 @@ result$parameters <- list(
 result$tsne$n_dims     <- n_dims
 result$tsne$perplexity <- args$perplexity
 
-## ── Create Seurat object with PCA reduction and run t-SNE ────────────────────
+if (n_cells >= TSNE_FFT_MIN_CELLS) {
 
-fake_counts <- Matrix::Matrix(0, nrow = 1L, ncol = n_cells, sparse = TRUE,
-                               dimnames = list("dummy_gene", cell_ids))
-seurat_obj  <- suppressWarnings(CreateSeuratObject(counts = fake_counts, assay = args$assay, project = "tsne_r"))
+  ## ── FFT-accelerated t-SNE (openTSNE) ──────────────────────────────────────
+  # Rtsne (Barnes-Hut, one thread) takes too long here. Same perplexity, seed and 1,000 iterations; learning rate
+  # n / 12 and PCA initialisation (FIt-SNE's defaults, as RunTSNE(tsne.method = "FIt-SNE") uses them) instead of
+  # Rtsne's fixed eta = 200 and random start, which converge poorly on large datasets (Belkina et al. 2019,
+  # Kobak & Berens 2019).
+  if (args$n_components > TSNE_FFT_MAX_COMPONENTS)
+    ErrorJSON(paste0("From ", format(TSNE_FFT_MIN_CELLS, big.mark = ","), " cells on, t-SNE runs FFT-accelerated, which ",
+                     "computes at most ", TSNE_FFT_MAX_COMPONENTS, " dimensions; this dataset has ",
+                     format(n_cells, big.mark = ","), " cells. Set the number of dimensions to ", TSNE_FFT_MAX_COMPONENTS,
+                     ", or use UMAP for more."))
+  fft <- run_fft_tsne(emb_cxp[, seq_len(n_dims), drop = FALSE], args$n_components, args$perplexity, args$seed_use,
+                      tmp_dir = if (!is.null(out_dir)) out_dir else tempdir())
+  tsne_embeddings <- fft$embedding
+  result$tsne$implementation <- fft$implementation
+  warn_env$w <- c(warn_env$w, paste0(format(n_cells, big.mark = ","), " cells: t-SNE ran FFT-accelerated (openTSNE, ",
+                                     "FIt-SNE algorithm) instead of Barnes-Hut (Rtsne), as for every dataset from ",
+                                     format(TSNE_FFT_MIN_CELLS, big.mark = ","), " cells on."))
 
-seurat_obj[["pca"]] <- CreateDimReducObject(
-  embeddings = emb_cxp,
-  key        = "PC_",
-  assay      = args$assay
-)
+} else {
 
-seurat_obj <- capture_warnings(suppressMessages(RunTSNE(
-  seurat_obj,
-  reduction    = "pca",
-  dims         = seq_len(n_dims),
-  dim.embed    = args$n_components,
-  perplexity   = args$perplexity,
-  seed.use     = args$seed_use,
-  verbose      = FALSE
-)))
+  ## ── Create Seurat object with PCA reduction and run t-SNE ──────────────────
 
-tsne_embeddings <- Embeddings(seurat_obj, reduction = "tsne")   # (n_cells x n_components)
+  fake_counts <- Matrix::Matrix(0, nrow = 1L, ncol = n_cells, sparse = TRUE,
+                                 dimnames = list("dummy_gene", cell_ids))
+  seurat_obj  <- suppressWarnings(CreateSeuratObject(counts = fake_counts, assay = args$assay, project = "tsne_r"))
+
+  seurat_obj[["pca"]] <- CreateDimReducObject(
+    embeddings = emb_cxp,
+    key        = "PC_",
+    assay      = args$assay
+  )
+
+  seurat_obj <- capture_warnings(suppressMessages(RunTSNE(
+    seurat_obj,
+    reduction    = "pca",
+    dims         = seq_len(n_dims),
+    dim.embed    = args$n_components,
+    perplexity   = args$perplexity,
+    seed.use     = args$seed_use,
+    verbose      = FALSE
+  )))
+
+  tsne_embeddings <- Embeddings(seurat_obj, reduction = "tsne")   # (n_cells x n_components)
+}
 
 ## ── Append t-SNE embeddings into the LOOM ────────────────────────────────────
 

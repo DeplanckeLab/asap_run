@@ -92,6 +92,9 @@ GENE_ID_PATH <- "row_attrs/_StableID"
 
 METHOD_TO_ALGORITHM <- c(louvain = 1L, louvain_mlr = 2L, slm = 3L, leiden = 4L)
 
+SNN_PRUNE       <- 1 / 15    # FindNeighbors prune.SNN default
+SNN_BLOCK_CELLS <- 65536L    # SNN columns computed per block (bounds the shared-neighbour product)
+
 ## CLI
 option_list <- list(
   make_option(c("-f", "--file"),       type = "character", default = NULL,     help = "Input LOOM file. [required]"),
@@ -138,6 +141,9 @@ suppressPackageStartupMessages({
 seurat_version <- tryCatch(as.character(packageVersion("Seurat")), error = function(e) "0.0.0")
 if (numeric_version(seurat_version) < numeric_version("5.0.0")) ErrorJSON(paste0("Seurat v5 required (found v", seurat_version, ")."))
 
+# FindNeighbors' Annoy search runs through future_lapply, whose 500 MiB globals cap stopped it at 1.07M cells.
+options(future.globals.maxSize = +Inf)
+
 ## ── LOOM helpers ──────────────────────────────────────────────────────────────
 
 write_1d_integer <- function(h5, path, vec) {
@@ -180,6 +186,69 @@ capture_warnings <- function(expr) {
     invokeRestart("muffleWarning")
   })
 }
+
+## ── Shared-nearest-neighbour graph ───────────────────────────────────────────
+# Same graph as Seurat's ComputeSNN (FindNeighbors, compute.SNN): for cells i and j sharing s of their k neighbours,
+# s / (k + (k - s)), entries below `prune` dropped. ComputeSNN forms the whole product A %*% t(A) before pruning: 9.8e8
+# entries at 1.07M cells with k = 20, of which 1.8e7 are kept. Here the product is formed and pruned one block of
+# columns at a time: same values, same sparse matrix.
+compute_snn_blocked <- function(nn_idx, prune, block = SNN_BLOCK_CELLS) {
+  n <- nrow(nn_idx)
+  k <- ncol(nn_idx)
+  A  <- sparseMatrix(i = rep.int(seq_len(n), k), j = as.vector(nn_idx), x = 1, dims = c(n, n))  # A[i, j] = 1: j is a neighbour of i
+  At <- t(A)
+  blocks <- lapply(seq.int(1L, n, by = block), function(s) {
+    S <- A %*% At[, s:min(s + block - 1L, n), drop = FALSE]   # shared-neighbour counts, columns s..e
+    S@x <- S@x / (k + (k - S@x))
+    S@x[S@x < prune] <- 0
+    drop0(S)
+  })
+  do.call(cbind, blocks)
+}
+
+## ── Singleton grouping ───────────────────────────────────────────────────────
+# Same result as Seurat 5.5.0's GroupSingletons (FindClusters, group.singletons = TRUE): each one-cell cluster joins the
+# cluster with the highest mean SNN weight to it, ties drawn after set.seed(1), in the same order. Seurat indexes the
+# graph by cell names for every (singleton, cluster) pair, O(n_cells) each time; here the singleton's graph column (the
+# graph is symmetric) gives its neighbours. Installed into Seurat's namespace below; re-check it on a Seurat upgrade.
+group_singletons_fast <- function(ids, SNN, group.singletons = TRUE, verbose = TRUE) {
+  singletons <- names(x = which(x = table(ids) == 1))
+  singletons <- intersect(x = unique(x = ids), singletons)
+  if (!group.singletons) {
+    ids[which(ids %in% singletons)] <- "singleton"
+    return(ids)
+  }
+  if (length(singletons) == 0) return(ids)
+  cluster_names <- setdiff(x = as.character(x = unique(x = ids)), y = singletons)
+  lab     <- as.character(ids)
+  members <- split(seq_along(lab), factor(lab, levels = unique(lab)))   # cell indices per cluster, in cell order
+  connectivity <- setNames(numeric(length(cluster_names)), cluster_names)
+  for (s in singletons) {
+    cell <- members[[s]]
+    rng  <- seq.int(SNN@p[cell] + 1L, length.out = SNN@p[cell + 1L] - SNN@p[cell])
+    nbr  <- SNN@i[rng] + 1L
+    w    <- SNN@x[rng]
+    nbr_lab <- lab[nbr]
+    connectivity[] <- 0                                    # mean SNN weight is 0 where no neighbour
+    for (j in intersect(cluster_names, nbr_lab)) {
+      cells_j <- members[[j]]
+      v   <- numeric(length(cells_j))
+      sel <- nbr_lab == j
+      v[match(nbr[sel], cells_j)] <- w[sel]
+      connectivity[j] <- mean(x = v)                       # = mean(SNN[i.cells, j.cells]) in Seurat
+    }
+    m  <- max(connectivity, na.rm = TRUE)
+    mi <- which(x = connectivity == m, arr.ind = TRUE)
+    set.seed(1)
+    closest_cluster <- sample(x = names(x = connectivity[mi]), 1)
+    lab[cell] <- closest_cluster
+    members[[closest_cluster]] <- sort(c(members[[closest_cluster]], cell))
+  }
+  ids <- setNames(lab, names(ids))
+  if (verbose) message(paste(length(singletons), "singletons identified.", length(unique(ids)), "final clusters."))
+  ids
+}
+assignInNamespace("GroupSingletons", group_singletons_fast, ns = "Seurat")
 
 ## ── Result skeleton ───────────────────────────────────────────────────────────
 
@@ -258,14 +327,21 @@ seurat_obj[["pca"]] <- CreateDimReducObject(
   assay      = args$assay
 )
 
-seurat_obj <- capture_warnings(suppressMessages(FindNeighbors(
-  seurat_obj,
-  reduction    = "pca",
-  dims         = seq_len(n_dims),
-  k.param      = args$n_neighbors,
-  annoy.metric = args$metric,
-  verbose      = FALSE
+# kNN search of FindNeighbors (Annoy, same index), then the SNN graph built in blocks (compute_snn_blocked).
+nn <- capture_warnings(suppressMessages(FindNeighbors(
+  Embeddings(seurat_obj, reduction = "pca")[, seq_len(n_dims), drop = FALSE],
+  k.param          = args$n_neighbors,
+  return.neighbor  = TRUE,
+  annoy.metric     = args$metric,
+  verbose          = FALSE
 )))
+snn <- compute_snn_blocked(Indices(nn), prune = SNN_PRUNE)
+rm(nn)
+dimnames(snn) <- list(cell_ids, cell_ids)
+snn <- as.Graph(snn)
+DefaultAssay(snn) <- args$assay
+seurat_obj[[paste0(args$assay, "_snn")]] <- snn
+rm(snn)
 
 seurat_obj <- capture_warnings(suppressMessages(FindClusters(
   seurat_obj,

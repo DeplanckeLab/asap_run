@@ -14,6 +14,8 @@ import numpy as np
 from pathlib import Path
 from typing import Any, Optional
 
+from tsne_fft import TSNE_FFT_MAX_COMPONENTS, TSNE_FFT_MIN_CELLS, fft_tsne, implementation as tsne_fft_implementation
+
 ## Constants
 DEFAULT_NP_DTYPE       = np.float64
 LOOM_CHUNK_GENES       = 64
@@ -166,23 +168,36 @@ def tsne(args):
     result["tsne"]["n_dims"]     = n_dims
     result["tsne"]["perplexity"] = perplexity
 
-    # Build AnnData with PCA embeddings and run t-SNE
-    import anndata
-    adata               = anndata.AnnData(X=np.zeros((n_cells, 1), dtype=np.float32))
-    adata.obs_names     = list(cell_ids)
-    adata.obsm["X_pca"] = emb_cxp[:, :n_dims].astype(DEFAULT_NP_DTYPE)
+    if n_cells >= TSNE_FFT_MIN_CELLS:
+        # sklearn's Barnes-Hut t-SNE takes too long here: FFT-accelerated t-SNE (openTSNE), parameters in tsne_fft.py.
+        if args.n_components > TSNE_FFT_MAX_COMPONENTS:
+            ErrorJSON(f"From {TSNE_FFT_MIN_CELLS:,} cells on, t-SNE runs FFT-accelerated, which computes at most "
+                      f"{TSNE_FFT_MAX_COMPONENTS} dimensions; this dataset has {n_cells:,} cells. Set the number of "
+                      f"dimensions to {TSNE_FFT_MAX_COMPONENTS}, or use UMAP for more.")
+        # sklearn's learning rate is 4x openTSNE's for the same step ("auto" is n / 12 in openTSNE units for both).
+        lr = "auto" if args.learning_rate == "auto" else 4.0 * args.learning_rate
+        tsne_embeddings = fft_tsne(emb_cxp[:, :n_dims], args.n_components, perplexity, lr, args.random_state)
+        result["tsne"]["implementation"] = tsne_fft_implementation()
+        warnings.append(f"{n_cells:,} cells: t-SNE ran FFT-accelerated (openTSNE, FIt-SNE algorithm) instead of "
+                        f"Barnes-Hut (sc.tl.tsne), as for every dataset from {TSNE_FFT_MIN_CELLS:,} cells on.")
+    else:
+        # Build AnnData with PCA embeddings and run t-SNE
+        import anndata
+        adata               = anndata.AnnData(X=np.zeros((n_cells, 1), dtype=np.float32))
+        adata.obs_names     = list(cell_ids)
+        adata.obsm["X_pca"] = emb_cxp[:, :n_dims].astype(DEFAULT_NP_DTYPE)
 
-    sc.tl.tsne(
-        adata,
-        n_pcs        = n_dims,
-        perplexity   = perplexity,
-        n_components = args.n_components,
-        random_state = args.random_state,
-        learning_rate= args.learning_rate,
-        use_rep      = "X_pca",
-    )
+        sc.tl.tsne(
+            adata,
+            n_pcs        = n_dims,
+            perplexity   = perplexity,
+            n_components = args.n_components,
+            random_state = args.random_state,
+            learning_rate= args.learning_rate,
+            use_rep      = "X_pca",
+        )
 
-    tsne_embeddings = adata.obsm["X_tsne"].astype(DEFAULT_NP_DTYPE)   # (n_cells x n_components)
+        tsne_embeddings = adata.obsm["X_tsne"].astype(DEFAULT_NP_DTYPE)   # (n_cells x n_components)
 
     # Append t-SNE embeddings into the LOOM
     f_rw, wt = _open_loom_with_retry(str(input_path), "r+")
@@ -212,7 +227,9 @@ HELP_TEXT = """
 t-SNE Script — scanpy backend
 
 Reads PCA cell embeddings from a LOOM file, runs sc.tl.tsne, appends t-SNE
-embeddings into the input LOOM, and writes output.json.
+embeddings into the input LOOM, and writes output.json. From 100,000 cells on,
+runs FFT-accelerated t-SNE (openTSNE, FIt-SNE algorithm; see tsne_fft.py) instead,
+which computes at most 2 dimensions.
 
 Options:
   -f             Input LOOM file.                                            [required]
