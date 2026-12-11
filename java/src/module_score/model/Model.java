@@ -1,3 +1,3 @@
 package module_score.model;
 
-public enum Model{Seurat, PCA}
+public enum Model{Seurat, PCA, Mean}

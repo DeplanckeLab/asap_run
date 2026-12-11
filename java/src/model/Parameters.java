@@ -415,8 +415,11 @@ public class Parameters
 						case "pca":
 							moduleScoreModel = module_score.model.Model.PCA;
 							break;
+						case "mean":
+							moduleScoreModel = module_score.model.Model.Mean;
+							break;
 						default:
-							new ErrorJSON("The entered model, "+args[i]+ ", does not exist!\nIt should be one of the following: [seurat, pca]");
+							new ErrorJSON("The entered model, "+args[i]+ ", does not exist!\nIt should be one of the following: [seurat, pca, mean]");
 						}
 						break;						
 					case "-o":
@@ -500,6 +503,35 @@ public class Parameters
 						i++;
 						selection = args[i];
 						break;
+					case "-indexes_file":
+						// Gene rows (0-based) separated by commas or white space, in a file: a gene set can name
+						// more rows than one command-line argument holds
+						i++;
+						if(!new File(args[i]).isFile()) new ErrorJSON("The '-indexes_file' file does not exist: " + args[i]);
+						String[] tokens = null;
+						try
+						{
+							tokens = new String(java.nio.file.Files.readAllBytes(new File(args[i]).toPath()), java.nio.charset.StandardCharsets.UTF_8).trim().split("[,\\s]+");
+						}
+						catch(java.io.IOException ioe)
+						{
+							new ErrorJSON("Cannot read the '-indexes_file' file: " + args[i]);
+						}
+						if(tokens.length == 1 && tokens[0].isEmpty()) new ErrorJSON("The '-indexes_file' file is empty: " + args[i]);
+						indexes = new long[tokens.length];
+						for(int k = 0; k < tokens.length; k++)
+						{
+							try
+							{
+								indexes[k] = Long.parseLong(tokens[k]);
+							}
+							catch(NumberFormatException nfe)
+							{
+								new ErrorJSON("The '-indexes_file' file should hold row indexes separated by commas. It holds '" + tokens[k].replaceAll("[\"\\\\]", "") + "'");
+							}
+							if(indexes[k] < 0) new ErrorJSON("The '-indexes_file' file should hold positive row indexes. It holds " + indexes[k]);
+						}
+						break;
 					case "-h":
 						i++;
 						DBManager.URL = Config.ConfigMAIN().getURLFromHost(args[i]);
@@ -510,8 +542,9 @@ public class Parameters
 			}
 		}
 		if(loomFile == null) new ErrorJSON("No Loom file is specified, please choose one by using the '-loom' option.");
-		if(geneset_id == -1 && metaName == null) new ErrorJSON("No geneset is specified, please choose one by using the '-geneset' or '-metadata' option.");
-		if(geneset_id != -1 && metaName != null) new ErrorJSON("You specified both '-geneset' AND '-metadata' options, pick only ONE");
+		int nGeneSources = (geneset_id != -1 ? 1 : 0) + (metaName != null ? 1 : 0) + (indexes != null ? 1 : 0);
+		if(nGeneSources == 0) new ErrorJSON("No geneset is specified, please choose one by using the '-geneset', '-metadata' or '-indexes_file' option.");
+		if(nGeneSources > 1) new ErrorJSON("You specified more than one of the '-geneset', '-metadata' and '-indexes_file' options, pick only ONE");
 		if(selection != null && metaName == null) new ErrorJSON("You specified a selection with '-sel' BUT '-metadata' IS NOT SET");
 		if(selection == null && metaName != null) new ErrorJSON("You specified a '-metadata' BUT selection with '-sel' IS NOT SET");
 		if(metaForComputation == null) new ErrorJSON("You should specify a dataset to use for computing the score, using '-dataset'");
@@ -2633,11 +2666,12 @@ public class Parameters
 				break;
 			case ModuleScore: 
 				System.out.println("ModuleScore Mode\n\nOptions:");
-				System.out.println("-m %s \t\tChoose a model amongst [seurat, pca] (default = seurat)");
+				System.out.println("-m %s \t\tChoose a model amongst [seurat, pca, mean] (default = seurat). mean: average of the genes in each cell, without control genes");
 				System.out.println("-o %s \t\t[Optional] Output JSON file.");
 				System.out.println("-loom %s \t[Required] Loom file to compute the module score on.");
 				System.out.println("-geneset %i \t[Required, or -metadata]Id of the gene set (in the DB) to use for selecting the genes used for the module score");
 				System.out.println("-metadata %s \t[Required, or -geneset]Name of the metadata (in the Loom) to use for selecting the genes used for the module score");
+				System.out.println("-indexes_file %s \t[Or -geneset, -metadata]File of the gene rows (0-based indexes in the Loom, separated by commas) used for the module score");
 				System.out.println("-dataset %s \t[Required]Name of the dataset (in the Loom) to use for computing the module score on its values");
 				System.out.println("-oAnnot %s \t[Optional] Output metadata for storing the scores (instead of JSON file)");
 				System.out.println("-seed %i \tValue of the seed for the pseudo-random generator (default = 42)");

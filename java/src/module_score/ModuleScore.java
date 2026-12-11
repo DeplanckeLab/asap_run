@@ -24,7 +24,20 @@ public class ModuleScore
 	public static void runModuleScore()
 	{
 		ArrayList<Long> selection = new ArrayList<Long>(); // Indexes in Loom file
-		if(Parameters.geneset_id != -1)
+		if(Parameters.indexes != null)
+		{
+			// Gene rows chosen by the caller (asap_web resolves a gene set of the project to its Loom rows)
+			LoomFile loom = new LoomFile("r", Parameters.loomFile);
+			long nGenes = loom.getDimensions()[0];
+			loom.close();
+			HashSet<Long> seen = new HashSet<Long>();
+			for(long i:Parameters.indexes)
+			{
+				if(i >= nGenes) new ErrorJSON("Row " + i + " is outside the Loom file, which has " + nGenes + " genes");
+				if(seen.add(i)) selection.add(i);
+			}
+		}
+		else if(Parameters.geneset_id != -1)
 		{
 			// Fetching gene set in DB
 			DBManager.connect();
@@ -68,6 +81,9 @@ public class ModuleScore
     		case Seurat:
     			scores = scoreSeurat(selection, Parameters.nBackgroundGenes, Parameters.nBins); // default is 100  24
     			break;
+    		case Mean:
+    			scores = scoreMean(selection);
+    			break;
     		default:
     			new ErrorJSON("This method is not implemented");
     		}
@@ -110,6 +126,19 @@ public class ModuleScore
 	{	
 		// TODO
 		return null;
+	}
+	
+	// Mean expression of the selected genes in each cell, without control genes (the score of a gene set of the project),
+	// computed while the dataset is read
+	private static float[] scoreMean(ArrayList<Long> selection)
+	{
+		LoomFile loom = new LoomFile("r", Parameters.loomFile);
+		long nGenes = loom.getDimensions()[0];
+		long[] dim = loom.getDimensions(Parameters.metaForComputation);
+		if(dim.length != 2 || dim[0] != nGenes) { loom.close(); new ErrorJSON("The dataset " + Parameters.metaForComputation + " is not a genes x cells matrix"); }
+		float[] res = loom.colMeansOfRows(selection, Parameters.metaForComputation);
+		loom.close();
+		return res;
 	}
 	
 	// In Seurat package, this method is ran on the normalized data if it exists. If not, on count data. Not on scaled data. 
