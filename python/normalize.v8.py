@@ -8,7 +8,12 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     _os.environ[_v] = str(max(1, min(int(_n) if _n.isdigit() else (_os.cpu_count() or 1), 64)))
 import argparse
 import json
+import math
 import sys
+import threading
+import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import h5py
 import numpy as np
 from pathlib import Path
@@ -68,38 +73,146 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
             elapsed += 1
 
 
-## Block helpers (bounded RAM: the matrix is never held in memory as a whole)
-BLOCK_BYTES = 64 * 1024**2  # target size of one float64 block
+## Streaming over cell blocks (bounded RAM: the matrix is never held in memory as a whole)
+# Every cell is normalized on its own, so the result does not depend on the block size. Blocks are whole input chunks
+# along the cell axis (each stored chunk is inflated once per pass), read and processed in READ_THREADS threads: zlib,
+# numpy and the output deflate release the GIL. Output chunks are deflated in the same threads and stored with
+# write_direct_chunk (same values and filter as h5py's gzip filter, which runs single-threaded inside HDF5).
+READ_BLOCK_CELLS = 1024   # cells per streamed block (whole chunks along the cell axis)
+READ_THREADS     = max(1, min(16, int(_os.environ["OMP_NUM_THREADS"])))  # blocks decoded and processed in parallel
 
-def _block_len(other_dim: int, chunk: int) -> int:
-    """Block length so that one float64 (block x other_dim) slab stays near BLOCK_BYTES; a multiple of the loom chunk."""
-    n = BLOCK_BYTES // (8 * max(1, other_dim))
-    return max(chunk, n // chunk * chunk)
+# HDF5 calls from the reader threads, one at a time (the library is not thread-safe). This is h5py's own global lock,
+# which every h5py call takes: with a separate lock, read_direct_chunk could run during another thread's h5py call
+# (a dataset property, an object freed by the garbage collector) and fail now and then ("Can't read unprocessed chunk
+# data (no VOL object wrap context?)"). Threads call nothing else from h5py: the geometry is read beforehand.
+try:
+    from h5py._objects import phil as _H5_LOCK
+except ImportError:  # pragma: no cover
+    _H5_LOCK = threading.RLock()
 
-def _read_cells(node: h5py.Dataset, c0: int, c1: int, cells_first: bool) -> np.ndarray:
-    """genes x cells float64 block for cells [c0, c1)."""
-    if cells_first:
-        return node[c0:c1, :].astype(DEFAULT_NP_DTYPE, copy=False).T
-    return node[:, c0:c1].astype(DEFAULT_NP_DTYPE, copy=False)
+def _chunk_decoder(ds: h5py.Dataset):
+    """Read one stored chunk and inflate it outside the HDF5 filter pipeline: zlib releases the GIL, so threads
+    decompress in parallel. None when the dataset uses other filters (blocks are then read with h5py slicing).
+    The dataset geometry is attached to the function (shape, chunks, dtype) so that threads need no h5py call."""
+    if ds.chunks is None or ds.dtype.kind not in "fiu" or ds.dtype.byteorder == ">":
+        return None
+    dcpl = ds.id.get_create_plist()
+    filters = [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
+    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
+        return None
+    dsid, shape, dtype, fill = ds.id, ds.chunks, ds.dtype, ds.fillvalue
+    def decode(offset):
+        with _H5_LOCK:
+            try:
+                mask, raw = dsid.read_direct_chunk(offset)
+            except Exception:
+                if dsid.get_chunk_info_by_coord(offset).byte_offset is not None:
+                    raise   # a stored chunk that could not be read: never replace it by the fill value
+                raw = None  # chunk never written: fill value
+        if raw is None:
+            return np.full(shape, fill, dtype=dtype)
+        if filters and not mask & 1:
+            raw = zlib.decompress(raw)
+        return np.frombuffer(raw, dtype=dtype).reshape(shape)
+    decode.ds_shape, decode.chunks, decode.dtype = ds.shape, ds.chunks, ds.dtype
+    return decode
+
+def _read_cells(ds: h5py.Dataset, decode, cells_first: bool, c0: int, c1: int) -> np.ndarray:
+    """Cells c0:c1 (c0 on a chunk boundary) as a genes x cells array (a transposed view for cells x genes storage)."""
+    if decode is None:
+        with _H5_LOCK:
+            return ds[c0:c1, :].T if cells_first else ds[:, c0:c1]
+    n_genes = decode.ds_shape[1] if cells_first else decode.ds_shape[0]
+    cg, cc = (decode.chunks[1], decode.chunks[0]) if cells_first else decode.chunks
+    out = np.empty((c1 - c0, n_genes) if cells_first else (n_genes, c1 - c0), dtype=decode.dtype)
+    for g0 in range(0, n_genes, cg):
+        g1 = min(g0 + cg, n_genes)
+        for k0 in range(c0, c1, cc):
+            k1 = min(k0 + cc, c1)
+            if cells_first:
+                out[k0 - c0:k1 - c0, g0:g1] = decode((k0, g0))[:k1 - k0, :g1 - g0]
+            else:
+                out[g0:g1, k0 - c0:k1 - c0] = decode((g0, k0))[:g1 - g0, :k1 - k0]
+    return out.T if cells_first else out
+
+def _for_cell_blocks(ds: h5py.Dataset, cells_first: bool, n_cells: int, fn, combine, align: int = 1) -> None:
+    """fn(c0, c1, block) on consecutive cell blocks (block: genes x cells) in worker threads; combine(result) in the
+    main thread, in block order, so that sums do not depend on the number of threads. Block starts are multiples of
+    align (the output chunk) and of the input chunk; when both cannot hold within 4 x READ_BLOCK_CELLS cells, blocks
+    are read with h5py slicing instead."""
+    decode = _chunk_decoder(ds)
+    cc = (ds.chunks[0] if cells_first else ds.chunks[1]) if ds.chunks else READ_BLOCK_CELLS
+    cc = cc * align // math.gcd(cc, align)
+    if cc > 4 * READ_BLOCK_CELLS:
+        decode, cc = None, align
+    step = cc * max(1, READ_BLOCK_CELLS // cc)
+    def task(c0):
+        c1 = min(c0 + step, n_cells)
+        return fn(c0, c1, _read_cells(ds, decode, cells_first, c0, c1))
+    starts = iter(range(0, n_cells, step))
+    with ThreadPoolExecutor(READ_THREADS) as ex:
+        pending = deque(ex.submit(task, c0) for _, c0 in zip(range(2 * READ_THREADS), starts))
+        while pending:
+            combine(pending.popleft().result())
+            c0 = next(starts, None)
+            if c0 is not None:
+                pending.append(ex.submit(task, c0))
+
+def _deflate_chunks(blk: np.ndarray, r_off: int, c_off: int, chunks: tuple, dtype, level: int) -> list:
+    """Stored chunks of out[r_off:r_off + rows, c_off:c_off + cols] = blk (r_off, c_off on chunk boundaries; the block
+    ends on a chunk boundary or at the dataset edge): [(offset, bytes, filter_mask)], deflated as HDF5's gzip filter
+    does. Edge chunks are zero-padded to the full chunk shape, as HDF5 stores them; a chunk that does not shrink is
+    stored raw with filter_mask 1, as the optional gzip filter of h5py does."""
+    cr, cc = chunks
+    n_r, n_c = blk.shape
+    tile = np.empty((cr, cc), dtype=dtype)
+    res = []
+    for r0 in range(0, n_r, cr):
+        r1 = min(r0 + cr, n_r)
+        for k0 in range(0, n_c, cc):
+            k1 = min(k0 + cc, n_c)
+            if r1 - r0 < cr or k1 - k0 < cc:
+                tile.fill(0)
+            tile[:r1 - r0, :k1 - k0] = blk[r0:r1, k0:k1]
+            data = zlib.compress(tile, level)
+            res.append(((r_off + r0, c_off + k0), data, 0) if len(data) < tile.nbytes else ((r_off + r0, c_off + k0), tile.tobytes(), 1))
+    return res
+
+def _write_chunks(ds: h5py.Dataset, chunks: list) -> None:
+    with _H5_LOCK:
+        for off, data, mask in chunks:
+            ds.id.write_direct_chunk(off, data, filter_mask=mask)
 
 ## Normalization implementations (mirror sc.pp.normalize_total + sc.pp.log1p, one block of cells at a time)
-def _cell_totals(node: h5py.Dataset, blocks: list, n_genes: int, n_cells: int, cells_first: bool, exclude_highly_expressed: bool, max_fraction: float) -> np.ndarray:
+def _cell_totals(node: h5py.Dataset, n_genes: int, n_cells: int, cells_first: bool, exclude_highly_expressed: bool, max_fraction: float) -> np.ndarray:
     """Per-cell totals; with exclude_highly_expressed, totals over genes whose max per-cell fraction is <= max_fraction."""
     cell_sums = np.empty(n_cells, dtype=DEFAULT_NP_DTYPE)
     gene_max_frac = np.zeros(n_genes, dtype=DEFAULT_NP_DTYPE) if exclude_highly_expressed else None
-    for c0, c1 in blocks:
-        blk  = _read_cells(node, c0, c1, cells_first)
+
+    def fn(c0, c1, blk):
+        blk  = blk.astype(DEFAULT_NP_DTYPE, copy=False)
         sums = blk.sum(axis=0)
+        if not exclude_highly_expressed:
+            return c0, c1, sums, None
+        with np.errstate(divide="ignore", invalid="ignore"):
+            np.divide(blk, sums[np.newaxis, :], out=blk, where=sums[np.newaxis, :] != 0)
+        blk[:, sums == 0] = 0
+        return c0, c1, sums, blk.max(axis=1)
+
+    def combine(r):
+        c0, c1, sums, gmax = r
         cell_sums[c0:c1] = sums
-        if exclude_highly_expressed:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                np.divide(blk, sums[np.newaxis, :], out=blk, where=sums[np.newaxis, :] != 0)
-            blk[:, sums == 0] = 0
-            np.maximum(gene_max_frac, blk.max(axis=1), out=gene_max_frac)
+        if gmax is not None:
+            np.maximum(gene_max_frac, gmax, out=gene_max_frac)
+
+    _for_cell_blocks(node, cells_first, n_cells, fn, combine)
     if exclude_highly_expressed:
         keep = gene_max_frac <= max_fraction
-        for c0, c1 in blocks:
-            cell_sums[c0:c1] = _read_cells(node, c0, c1, cells_first)[keep, :].sum(axis=0)
+        def fn_keep(c0, c1, blk):
+            return c0, c1, blk.astype(DEFAULT_NP_DTYPE, copy=False)[keep, :].sum(axis=0)
+        def combine_keep(r):
+            cell_sums[r[0]:r[1]] = r[2]
+        _for_cell_blocks(node, cells_first, n_cells, fn_keep, combine_keep)
     return cell_sums
 
 def _log_label(base: Optional[float]) -> tuple[str, Optional[float]]:
@@ -178,11 +291,9 @@ def normalize(args):
             ca_len = f_in[_CELL_ID_PATH].shape[0]
             cells_first = s0 == ca_len and s1 == ra_len   # matrix stored cells×genes (else canonical genes×cells)
             n_genes, n_cells = (s1, s0) if cells_first else (s0, s1)
-            step   = _block_len(n_genes, LOOM_CHUNK_CELLS)
-            blocks = [(c0, min(c0 + step, n_cells)) for c0 in range(0, n_cells, step)]
 
             # Pass 1: per-cell totals → effective target sum (median of non-zero totals unless --target_sum)
-            cell_sums = _cell_totals(node, blocks, n_genes, n_cells, cells_first, args.exclude_highly_expressed, args.max_fraction)
+            cell_sums = _cell_totals(node, n_genes, n_cells, cells_first, args.exclude_highly_expressed, args.max_fraction)
             non_zero  = cell_sums[cell_sums > 0]
             effective_target = float(args.target_sum) if args.target_sum is not None else (float(np.median(non_zero)) if len(non_zero) > 0 else 1.0)
             result["parameters"]["effective_target_sum"] = effective_target
@@ -191,9 +302,11 @@ def normalize(args):
             out = f_tmp.create_dataset("layer", shape=(n_genes, n_cells), dtype=LOOM_DTYPE,
                                        chunks=(min(n_genes, LOOM_CHUNK_GENES), min(n_cells, LOOM_CHUNK_CELLS)),
                                        compression=LOOM_COMPRESSION, compression_opts=LOOM_COMPRESSION_LEVEL)
-            is_count_norm = 1
-            for c0, c1 in blocks:
-                blk  = _read_cells(node, c0, c1, cells_first)
+            out_chunks, out_dtype = out.chunks, out.dtype
+            is_count = [1]
+
+            def fn(c0, c1, blk):
+                blk  = blk.astype(DEFAULT_NP_DTYPE, copy=False)
                 sums = cell_sums[np.newaxis, c0:c1]
                 blk *= effective_target
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -203,9 +316,15 @@ def normalize(args):
                     np.log1p(blk, out=blk)
                     if log_base_used is not None:
                         blk /= np.log(log_base_used)
-                if is_count_norm and not np.all(blk == np.floor(blk)):
-                    is_count_norm = 0
-                out[:, c0:c1] = blk
+                whole = 1 if not is_count[0] else int(np.all(blk == np.floor(blk)))
+                return whole, _deflate_chunks(blk, 0, c0, out_chunks, out_dtype, LOOM_COMPRESSION_LEVEL)
+
+            def combine(r):
+                is_count[0] &= r[0]
+                _write_chunks(out, r[1])
+
+            _for_cell_blocks(node, cells_first, n_cells, fn, combine, align=out_chunks[1])
+            is_count_norm = is_count[0]
 
         # Append normalized layer into the input LOOM
         f_rw, wt = _open_loom_with_retry(str(input_path), "r+")

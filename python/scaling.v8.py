@@ -8,7 +8,11 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
     _os.environ[_v] = str(max(1, min(int(_n) if _n.isdigit() else (_os.cpu_count() or 1), 64)))
 import argparse
 import json
+import math
 import sys
+import threading
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 import h5py
 import numpy as np
 from pathlib import Path
@@ -61,11 +65,95 @@ def _block_len(other_dim: int, chunk: int) -> int:
     n = BLOCK_BYTES // (8 * max(1, other_dim))
     return max(chunk, n // chunk * chunk)
 
-def _read_genes(node: h5py.Dataset, g0: int, g1: int, cells_first: bool) -> np.ndarray:
-    """cells x genes float64 block for genes [g0, g1) (same memory layout as a full read)."""
-    if cells_first:
-        return node[:, g0:g1].astype(DEFAULT_NP_DTYPE, copy=False)
-    return node[g0:g1, :].astype(DEFAULT_NP_DTYPE, copy=False).T
+# Genes are read in bands of whole input chunks along the gene axis (each stored chunk is inflated once), decoded in
+# READ_THREADS threads. sc.pp.scale runs per gene, so each band is cut into blocks of genes scaled in parallel threads
+# (numpy releases the GIL); output chunks are deflated in the same threads and stored with write_direct_chunk (same
+# values and filter as h5py's gzip filter, which runs single-threaded inside HDF5).
+READ_BAND_GENES = 1024   # genes per band (whole chunks along the gene axis)
+READ_THREADS    = max(1, min(16, int(_os.environ["OMP_NUM_THREADS"])))  # chunks decoded / blocks scaled in parallel
+SCALE_MEM_BYTES = 16 * 1024**3   # RAM for the float64 blocks being scaled at once (about 2 copies per block)
+
+# HDF5 calls from the threads, one at a time (the library is not thread-safe). This is h5py's own global lock, which
+# every h5py call takes: with a separate lock, read_direct_chunk could run during another thread's h5py call and fail
+# now and then ("Can't read unprocessed chunk data (no VOL object wrap context?)"). Threads call nothing else from h5py.
+try:
+    from h5py._objects import phil as _H5_LOCK
+except ImportError:  # pragma: no cover
+    _H5_LOCK = threading.RLock()
+
+def _chunk_decoder(ds: h5py.Dataset):
+    """Read one stored chunk and inflate it outside the HDF5 filter pipeline: zlib releases the GIL, so threads
+    decompress in parallel. None when the dataset uses other filters (blocks are then read with h5py slicing).
+    The dataset geometry is attached to the function (shape, chunks, dtype) so that threads need no h5py call."""
+    if ds.chunks is None or ds.dtype.kind not in "fiu" or ds.dtype.byteorder == ">":
+        return None
+    dcpl = ds.id.get_create_plist()
+    filters = [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
+    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
+        return None
+    dsid, shape, dtype, fill = ds.id, ds.chunks, ds.dtype, ds.fillvalue
+    def decode(offset):
+        with _H5_LOCK:
+            try:
+                mask, raw = dsid.read_direct_chunk(offset)
+            except Exception:
+                if dsid.get_chunk_info_by_coord(offset).byte_offset is not None:
+                    raise   # a stored chunk that could not be read: never replace it by the fill value
+                raw = None  # chunk never written: fill value
+        if raw is None:
+            return np.full(shape, fill, dtype=dtype)
+        if filters and not mask & 1:
+            raw = zlib.decompress(raw)
+        return np.frombuffer(raw, dtype=dtype).reshape(shape)
+    decode.ds_shape, decode.chunks, decode.dtype = ds.shape, ds.chunks, ds.dtype
+    return decode
+
+def _read_gene_band(ds: h5py.Dataset, decode, cells_first: bool, g0: int, g1: int, pool) -> np.ndarray:
+    """Genes g0:g1 (g0 on a chunk boundary), every cell, in the stored orientation: (genes, cells) or (cells, genes).
+    Chunk columns are decoded in parallel by pool."""
+    if decode is None:
+        with _H5_LOCK:
+            return ds[:, g0:g1] if cells_first else ds[g0:g1, :]
+    n_cells = decode.ds_shape[0] if cells_first else decode.ds_shape[1]
+    cc = decode.chunks[0] if cells_first else decode.chunks[1]
+    cg = decode.chunks[1] if cells_first else decode.chunks[0]
+    out = np.empty((n_cells, g1 - g0) if cells_first else (g1 - g0, n_cells), dtype=decode.dtype)
+    def task(k0):
+        k1 = min(k0 + cc, n_cells)
+        for r0 in range(g0, g1, cg):
+            r1 = min(r0 + cg, g1)
+            if cells_first:
+                out[k0:k1, r0 - g0:r1 - g0] = decode((k0, r0))[:k1 - k0, :r1 - r0]
+            else:
+                out[r0 - g0:r1 - g0, k0:k1] = decode((r0, k0))[:r1 - r0, :k1 - k0]
+    for _ in pool.map(task, range(0, n_cells, cc)):
+        pass
+    return out
+
+def _deflate_chunks(blk: np.ndarray, r_off: int, c_off: int, chunks: tuple, dtype, level: int) -> list:
+    """Stored chunks of out[r_off:r_off + rows, c_off:c_off + cols] = blk (r_off, c_off on chunk boundaries; the block
+    ends on a chunk boundary or at the dataset edge): [(offset, bytes, filter_mask)], deflated as HDF5's gzip filter
+    does. Edge chunks are zero-padded to the full chunk shape, as HDF5 stores them; a chunk that does not shrink is
+    stored raw with filter_mask 1, as the optional gzip filter of h5py does."""
+    cr, cc = chunks
+    n_r, n_c = blk.shape
+    tile = np.empty((cr, cc), dtype=dtype)
+    res = []
+    for r0 in range(0, n_r, cr):
+        r1 = min(r0 + cr, n_r)
+        for k0 in range(0, n_c, cc):
+            k1 = min(k0 + cc, n_c)
+            if r1 - r0 < cr or k1 - k0 < cc:
+                tile.fill(0)
+            tile[:r1 - r0, :k1 - k0] = blk[r0:r1, k0:k1]
+            data = zlib.compress(tile, level)
+            res.append(((r_off + r0, c_off + k0), data, 0) if len(data) < tile.nbytes else ((r_off + r0, c_off + k0), tile.tobytes(), 1))
+    return res
+
+def _write_chunks(ds: h5py.Dataset, chunks: list) -> None:
+    with _H5_LOCK:
+        for off, data, mask in chunks:
+            ds.id.write_direct_chunk(off, data, filter_mask=mask)
 
 def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
     """Try to open a LOOM/HDF5 file, retrying every second if locked.
@@ -148,21 +236,49 @@ def scale(args):
             ca_len = f_in[_CELL_ID_PATH].shape[0]
             cells_first = s0 == ca_len and s1 == ra_len   # matrix stored cells×genes (else canonical genes×cells)
             n_genes, n_cells = (s1, s0) if cells_first else (s0, s1)
-            step = _block_len(n_cells, LOOM_CHUNK_GENES)
+            step = _block_len(n_cells, LOOM_CHUNK_GENES)   # genes per sc.pp.scale call
 
             out = f_tmp.create_dataset("layer", shape=(n_genes, n_cells), dtype=LOOM_DTYPE,
                                        chunks=(min(n_genes, LOOM_CHUNK_GENES), min(n_cells, LOOM_CHUNK_CELLS)),
                                        compression=LOOM_COMPRESSION, compression_opts=LOOM_COMPRESSION_LEVEL)
-            is_count_scaled = 1
-            for g0 in range(0, n_genes, step):
-                g1 = min(g0 + step, n_genes)
-                adata = anndata.AnnData(X=_read_genes(node, g0, g1, cells_first))   # cells × genes block
+            out_chunks, out_dtype = out.chunks, out.dtype
+
+            # Bands: whole input chunks along genes and whole output chunks (multiples of both)
+            decode = _chunk_decoder(node)
+            cg = node.chunks[1 if cells_first else 0] if node.chunks else READ_BAND_GENES
+            cg = cg * out_chunks[0] // math.gcd(cg, out_chunks[0])
+            if cg > 4 * READ_BAND_GENES:
+                decode, cg = None, out_chunks[0]
+            band = cg * max(1, READ_BAND_GENES // cg)
+            n_par = max(1, min(READ_THREADS, SCALE_MEM_BYTES // (2 * 8 * n_cells * step)))
+
+            def scale_block(arr, g0, g1):
+                # Same array as a whole read of genes g0:g1 gives (cells x genes float64, same memory layout)
+                try:
+                    import numba
+                    numba.set_num_threads(1)   # thread-local: no nested numba thread pools inside the worker threads
+                except Exception:
+                    pass
+                x = arr.astype(DEFAULT_NP_DTYPE, copy=False) if cells_first else arr.astype(DEFAULT_NP_DTYPE, copy=False).T
+                adata = anndata.AnnData(X=x)   # cells x genes block
                 sc.pp.scale(adata, zero_center=args.zero_center, max_value=args.max_value)
-                scaled_gxc = adata.X.T   # back to genes × cells
-                if is_count_scaled and not np.all(scaled_gxc == np.floor(scaled_gxc)):
-                    is_count_scaled = 0
-                out[g0:g1, :] = scaled_gxc
-                del adata, scaled_gxc
+                scaled_gxc = adata.X.T   # back to genes x cells
+                whole = int(np.all(scaled_gxc == np.floor(scaled_gxc)))
+                return whole, _deflate_chunks(scaled_gxc, g0, 0, out_chunks, out_dtype, LOOM_COMPRESSION_LEVEL)
+
+            is_count_scaled = 1
+            with ThreadPoolExecutor(READ_THREADS) as read_pool, ThreadPoolExecutor(n_par) as scale_pool:
+                for b0 in range(0, n_genes, band):
+                    b1 = min(b0 + band, n_genes)
+                    arr = _read_gene_band(node, decode, cells_first, b0, b1, read_pool)
+                    blocks = [(g0, min(g0 + step, b1)) for g0 in range(b0, b1, step)]
+                    jobs = [scale_pool.submit(scale_block, arr[:, g0 - b0:g1 - b0] if cells_first else arr[g0 - b0:g1 - b0, :], g0, g1)
+                            for g0, g1 in blocks]
+                    for job in jobs:
+                        whole, chunks = job.result()
+                        is_count_scaled &= whole
+                        _write_chunks(out, chunks)
+                    del arr, jobs
 
         # Append scaled layer into the input LOOM
         f_rw, wt = _open_loom_with_retry(str(input_path), "r+")
