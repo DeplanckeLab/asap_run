@@ -34,6 +34,14 @@ Options:
   --weight_by_var    Weight cell embeddings by variance.         [default: TRUE]
   --seed_use         Random seed.                                 [default: 42]
 
+  The matrix is read in blocks of cells by parallel readers, then RunPCA's steps run on it (flagged genes without
+  variance dropped, RowVar total variance, set.seed + irlba on cells x features, not centered).
+  From 100,000 cells the same decomposition is computed exactly instead of with irlba: the features x features matrix
+  X'X (X = cells x features, not centered, as RunPCA) is accumulated from a sparse copy of X - minimum(gene) by
+  parallel workers, its top n_pcs eigenvectors are the loadings (eigen, or RSpectra above 1000 features), and the
+  embeddings are X %*% loadings (weight_by_var) or that divided by the singular values. Each loading vector is signed
+  so that its largest entry is positive (irlba's signs are arbitrary).
+
   --help             Show this message and exit.
 
 Output JSON pca_sc block:
@@ -80,6 +88,14 @@ LOOM_GZIP_LEVEL  <- 2L
 LOOM_DTYPE       <- "float64"  # on-disk precision: "float32" or "float64"
 OUTPUT_JSON_NAME <- "output.json"
 
+LARGE_DATA_CELLS <- 100000L  # from this many cells, exact PCA from X'X instead of irlba (see below)
+READ_BLOCK_CELLS <- 1024L    # cells per streamed block (whole 1024-cell chunks)
+GROUP_BLOCKS     <- 16L      # blocks per reader task
+MAX_WORKERS      <- 16L      # forked reader processes at most
+GRAM_PANELS      <- 8L       # X'X is computed in 8 gene panels per worker (bounds each worker's memory)
+FILL_BLOCKS      <- 4L       # blocks per reader task when the sparse matrix is filled (bounds the parent's buffers)
+EIGEN_FULL_MAX   <- 1000L    # up to this many features, eigen() (LAPACK); above, RSpectra::eigs_sym for the top n_pcs
+
 CELL_ID_PATH <- "col_attrs/CellID"
 GENE_ID_PATH <- "row_attrs/_StableID"
 
@@ -121,7 +137,6 @@ output_json_path <- if (!is.null(out_dir)) file.path(out_dir, OUTPUT_JSON_NAME) 
 suppressPackageStartupMessages({
   library(hdf5r)
   library(Matrix)
-  library(Seurat)
 })
 
 seurat_version <- tryCatch(as.character(packageVersion("Seurat")), error = function(e) "0.0.0")
@@ -156,12 +171,12 @@ write_2d_dataset <- function(h5, path, mat, dim1, dim2) {
 warn_env <- new.env(parent = emptyenv())
 warn_env$w <- character(0)
 
-open_loom_with_retry <- function(path, mode, max_wait = 600L) {
+open_loom_with_retry <- function(path, mode, max_wait = 600L, fail = ErrorJSON) {
   elapsed <- 0L
   repeat {
     h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
     if (!inherits(h5, "error")) return(list(h5 = h5, wait_time = elapsed))
-    if (elapsed >= max_wait) ErrorJSON(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
+    if (elapsed >= max_wait) fail(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
     Sys.sleep(1)
     elapsed <- elapsed + 1L
   }
@@ -185,7 +200,7 @@ result <- list(
   wait_time  = 0L
 )
 
-## ── Read the LOOM file ────────────────────────────────────────────────────────
+## ── Read the LOOM metadata (the matrix is streamed below) ─────────────────────
 
 ret   <- open_loom_with_retry(input_path, mode = "r")
 h5_in <- ret$h5
@@ -194,39 +209,32 @@ result$wait_time <- result$wait_time + ret$wait_time
 src_path <- sub("^/", "", args$input_meta)
 if (!h5_in$exists(src_path)) ErrorJSON(paste0("Source path '", args$input_meta, "' not found in LOOM file."))
 
-raw_mat <- h5_in[[src_path]][,]
-ra_len  <- h5_in[[GENE_ID_PATH]]$dims
-ca_len  <- h5_in[[CELL_ID_PATH]]$dims
-if (!is.na(ra_len) && !is.na(ca_len) && nrow(raw_mat) == ca_len && ncol(raw_mat) == ra_len) {
-  matrix_gxc <- t(raw_mat)   # Python-written: transpose back to genes x cells
-} else {
-  matrix_gxc <- raw_mat      # R-written: double reversal already cancelled out
-}
-n_genes <- nrow(matrix_gxc)
-n_cells <- ncol(matrix_gxc)
-
-cell_ids <- as.character(h5_in[[CELL_ID_PATH]][])
-gene_ids <- as.character(h5_in[[GENE_ID_PATH]][])
+dims   <- h5_in[[src_path]]$dims   # hdf5r order: reversed from h5py
+ra_len <- h5_in[[GENE_ID_PATH]]$dims
+ca_len <- h5_in[[CELL_ID_PATH]]$dims
+# Python-written (h5py genes x cells) reads as cells x genes here; a square matrix is taken as Python-written.
+cells_dim1 <- length(dims) == 2 && dims[1] == ca_len && dims[2] == ra_len
+if (!cells_dim1 && !(length(dims) == 2 && dims[1] == ra_len && dims[2] == ca_len))
+  ErrorJSON(paste0("Source path '", args$input_meta, "' is not a genes x cells matrix (", paste(dims, collapse = " x "), ")."))
+n_genes <- as.integer(ra_len)
+n_cells <- as.integer(ca_len)
 
 # Read HVG flags if --features is provided
 if (!is.null(args$features)) {
   hvg_path <- sub("^/", "", args$features)
   if (!h5_in$exists(hvg_path)) ErrorJSON(paste0("--features path '", args$features, "' not found in LOOM file."))
-  hvg_flags    <- as.integer(h5_in[[hvg_path]][])
+  hvg_flags <- as.integer(h5_in[[hvg_path]][])
   if (length(hvg_flags) != n_genes) ErrorJSON(paste0("--features dataset length (", length(hvg_flags), ") does not match number of genes (", n_genes, ")."))
-  features_vec <- gene_ids[hvg_flags == 1L]
-  if (length(features_vec) == 0) ErrorJSON("No genes selected by --features (all flags are 0).")
+  feat_idx <- which(hvg_flags == 1L)
+  if (length(feat_idx) == 0) ErrorJSON("No genes selected by --features (all flags are 0).")
 } else {
-  features_vec <- gene_ids
+  feat_idx <- seq_len(n_genes)
 }
-
-rownames(matrix_gxc) <- gene_ids
-colnames(matrix_gxc) <- cell_ids
-h5_in$close_all()
+h5_in$close_all()   # the readers are forked: no file open in the parent
 
 ## ── Cap n_pcs ─────────────────────────────────────────────────────────────────
 
-n_pcs_actual <- min(args$n_pcs, length(features_vec) - 1L, n_cells - 1L)
+n_pcs_actual <- min(args$n_pcs, length(feat_idx) - 1L, n_cells - 1L)
 if (n_pcs_actual < args$n_pcs) {
   warn_env$w <- c(warn_env$w, paste0("n_pcs capped from ", args$n_pcs, " to ", n_pcs_actual, " (min(n_features, n_cells) - 1)."))
 }
@@ -242,27 +250,203 @@ result$parameters <- list(
   seed_use         = args$seed_use
 )
 result$pca_sc$n_pcs      <- n_pcs_actual
-result$pca_sc$n_features <- length(features_vec)
+result$pca_sc$n_features <- length(feat_idx)
 
-## ── Create Seurat object and run PCA ─────────────────────────────────────────
+## ── Streamed reads over cell blocks (forked readers) ──────────────────────────
 
-# Use zero sparse counts; RunPCA reads from scale.data.
-fake_counts <- Matrix::Matrix(0, nrow = n_genes, ncol = n_cells, sparse = TRUE,
-                               dimnames = list(gene_ids, cell_ids))
-seurat_obj  <- suppressWarnings(CreateSeuratObject(counts = fake_counts, assay = args$assay, project = "pca_r"))
-seurat_obj[[args$assay]] <- SetAssayData(seurat_obj[[args$assay]], layer = "scale.data", new.data = matrix_gxc)
+n_threads <- suppressWarnings(as.integer(Sys.getenv("OMP_NUM_THREADS", "")))
+if (is.na(n_threads) || n_threads < 1L) n_threads <- parallel::detectCores()
+block_starts <- seq.int(1L, n_cells, by = READ_BLOCK_CELLS)
+block_groups <- split(block_starts, ceiling(seq_along(block_starts) / GROUP_BLOCKS))
+n_workers    <- max(1L, min(MAX_WORKERS, n_threads, length(block_groups)))
+group_waves  <- split(block_groups, ceiling(seq_along(block_groups) / n_workers))   # one group per worker at a time
 
-seurat_obj <- capture_warnings(suppressMessages(RunPCA(
-  seurat_obj,
-  assay         = args$assay,
-  features      = features_vec,
-  npcs          = n_pcs_actual,
-  weight.by.var = args$weight_by_var,
-  seed.use      = args$seed_use,
-  verbose       = FALSE
-)))
+# Cells r0:r1, genes `cols` (sorted) as a dense cells x genes matrix (doubles, as hdf5r reads them).
+read_block <- function(ds, r0, r1, cols) {
+  g1 <- max(cols)
+  d  <- if (cells_dim1) ds[r0:r1, 1:g1, drop = FALSE] else t(ds[1:g1, r0:r1, drop = FALSE])
+  if (length(cols) == g1) d else d[, cols, drop = FALSE]
+}
 
-cell_embeddings <- Embeddings(seurat_obj, reduction = "pca")   # (n_cells x n_pcs)
+# fn(ds, r0, r1) on each block of the given groups, in forked workers; results in block order.
+map_groups <- function(groups, fn) {
+  task <- function(starts) tryCatch({
+    h5 <- open_loom_with_retry(input_path, mode = "r", fail = stop)$h5   # another process may hold a write lock
+    on.exit(h5$close_all())
+    ds <- h5[[src_path]]
+    # gc() after each block: a worker inherits the parent's heap size as its collection threshold, so with the sparse
+    # matrix being filled in the parent it would otherwise keep several GB of read buffers before collecting them
+    lapply(starts, function(r0) { r <- fn(ds, r0, min(r0 + READ_BLOCK_CELLS - 1L, n_cells)); invisible(gc()); r })
+  }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error"))
+  res <- parallel::mclapply(groups, task, mc.cores = n_workers, mc.preschedule = TRUE)
+  for (r in res) {
+    if (is.null(r) || inherits(r, "try-error"))
+      ErrorJSON(paste0("Reading ", args$input_meta, " failed: a reader process stopped (out of memory?)."))
+    if (inherits(r, "block_error")) ErrorJSON(paste0("Reading ", args$input_meta, " failed: ", r$message))
+  }
+  unlist(res, recursive = FALSE)
+}
+
+# Per gene: minimum, maximum, number of cells at the minimum, mean and sum of squared deviations (Chan et al. merge).
+block_stats <- function(d) {
+  mn <- matrixStats::colMins(d)
+  m  <- colMeans(d)
+  list(n = as.numeric(nrow(d)), min = mn, max = matrixStats::colMaxs(d), cnt = colSums(d == rep(mn, each = nrow(d))),
+       mean = m, M2 = colSums((d - rep(m, each = nrow(d)))^2))
+}
+merge_stats <- function(a, b) {
+  if (is.null(a)) return(b)
+  n <- a$n + b$n
+  delta <- b$mean - a$mean
+  list(n = n, min = pmin(a$min, b$min), max = pmax(a$max, b$max),
+       cnt = ifelse(a$min < b$min, a$cnt, ifelse(a$min > b$min, b$cnt, a$cnt + b$cnt)),
+       mean = a$mean + delta * (b$n / n), M2 = a$M2 + b$M2 + delta^2 * (a$n * b$n / n))
+}
+
+## ── PrepDR5: drop features without variance ───────────────────────────────────
+
+# Each flagged gene is kept when its own variance is > 0. (The former script let Seurat 5.5.0 PrepDR5 do it with
+# features[features.var > 0], features.var computed on ALL genes: feature j was tested on gene j of the matrix, so with
+# --features on a layer whose other rows are constant, as scaling --features writes them, most flagged genes were dropped.)
+need <- feat_idx
+st   <- NULL
+for (g in group_waves) {
+  for (b in map_groups(g, function(ds, r0, r1) block_stats(read_block(ds, r0, r1, need)))) st <- merge_stats(st, b)
+}
+keep    <- !is.na(st$max) & st$max > st$min                 # var > 0
+kept    <- feat_idx[keep]                                   # genes used, in gene order
+kept_in <- match(kept, need)
+if (length(kept) == 0) ErrorJSON("None of the requested features have any variance.")
+n_kept  <- length(kept)
+npcs    <- min(n_pcs_actual, n_kept - 1L)                   # RunPCA.default: min(npcs, nrow(object) - 1)
+
+## ── RunPCA.default (approx = TRUE): irlba on cells x features ─────────────────
+
+if (n_cells < LARGE_DATA_CELLS) {
+  # Dense cells x features matrix, as t(object) in RunPCA.default
+  A <- matrix(0, nrow = n_cells, ncol = n_kept)
+  for (g in group_waves) {
+    for (b in map_groups(g, function(ds, r0, r1) list(r0 = r0, d = read_block(ds, r0, r1, kept)))) {
+      A[b$r0:(b$r0 + nrow(b$d) - 1L), ] <- b$d
+    }
+  }
+  # total.variance <- sum(RowVar(object)): RowVar is per feature, so it is computed on feature slices
+  row_var <- unlist(lapply(split(seq_len(n_kept), ceiling(seq_len(n_kept) / 256L)),
+                           function(j) Seurat:::RowVar(t(A[, j, drop = FALSE]))))
+  total_variance <- sum(row_var)
+} else {
+  # Exact PCA. irlba on X (cells x features, not centered) approximates its top singular triplets; they are computed
+  # here from X'X = V D^2 V'. X'X is accumulated from S = X - min(gene), sparse whatever the layer (scaled zeros all
+  # sit at the gene's minimum): X'X = S'S + s m' + m s' + n m m', with m the gene minima and s the column sums of S.
+  gmin  <- st$min[kept_in]
+  nnz_g <- n_cells - st$cnt[kept_in]
+  if (anyNA(gmin) || anyNA(nnz_g)) ErrorJSON(paste0(args$input_meta, " contains NaN values: PCA needs finite values."))
+  nnz <- sum(as.numeric(nnz_g))
+  if (nnz >= 2^31) ErrorJSON(paste0(args$input_meta, " has too many values that differ from their gene's minimum (", nnz, ") for a sparse matrix: select fewer genes with --features."))
+  total_variance <- sum(st$M2[kept_in] / (n_cells - 1))
+  # S as features x cells (one column per cell), filled in cell order as the blocks are read
+  sp_x <- numeric(nnz)
+  sp_i <- integer(nnz)
+  sp_p <- integer(n_cells + 1L)
+  pos  <- 0
+  fill_groups <- split(block_starts, ceiling(seq_along(block_starts) / FILL_BLOCKS))
+  for (g in split(fill_groups, ceiling(seq_along(fill_groups) / n_workers))) {
+    blocks <- map_groups(g, function(ds, r0, r1) {
+      d <- t(read_block(ds, r0, r1, kept)) - gmin   # features x cells
+      list(r0 = r0, sp = as(d, "CsparseMatrix"))
+    })
+    for (b in blocks) {
+      k <- length(b$sp@x)
+      if (pos + k > nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
+      if (k > 0) {
+        sp_x[pos + seq_len(k)] <- b$sp@x
+        sp_i[pos + seq_len(k)] <- b$sp@i
+      }
+      sp_p[b$r0 + seq_len(ncol(b$sp))] <- as.integer(pos + b$sp@p[-1L])
+      pos <- pos + k
+    }
+    rm(blocks)
+    invisible(gc())   # the parent's collection threshold is large too: free each wave's buffers now
+  }
+  if (pos != nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
+  S <- new("dgCMatrix", i = sp_i, p = sp_p, x = sp_x, Dim = c(n_kept, n_cells))
+  rm(sp_i, sp_x, sp_p)
+  s_sum <- Matrix::rowSums(S)
+
+  # X'X by gene panels in forked workers (S is shared copy-on-write); panels hold similar numbers of non-zeros
+  n_panels <- min(n_kept, GRAM_PANELS * n_workers)
+  panel_id <- pmin(n_panels, 1L + floor((cumsum(as.numeric(nnz_g)) - nnz_g / 2) / (nnz / n_panels)))
+  panels   <- unname(split(seq_len(n_kept), panel_id))
+  XtX      <- matrix(0, n_kept, n_kept)
+  for (w in split(panels, ceiling(seq_along(panels) / n_workers))) {
+    res <- parallel::mclapply(w, function(j) tryCatch({
+      Gj <- as.matrix(Matrix::tcrossprod(S, S[j, , drop = FALSE]))
+      Gj + outer(s_sum, gmin[j]) + outer(gmin, s_sum[j]) + n_cells * outer(gmin, gmin[j])
+    }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
+    mc.cores = n_workers, mc.preschedule = TRUE)
+    for (k in seq_along(w)) {
+      r <- res[[k]]
+      if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
+      if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
+      XtX[, w[[k]]] <- r
+    }
+    rm(res, r)
+    invisible(gc())
+  }
+
+  # Top npcs eigenvectors of X'X: the right singular vectors of X (the feature loadings)
+  if (n_kept <= EIGEN_FULL_MAX) {
+    e <- eigen(XtX, symmetric = TRUE)
+    lambda <- e$values[seq_len(npcs)]
+    V      <- e$vectors[, seq_len(npcs), drop = FALSE]
+    message("eigen: ", n_kept, " features")
+  } else {
+    e <- RSpectra::eigs_sym(XtX, k = npcs, which = "LA", opts = list(maxitr = 10000L))
+    if (e$nconv < npcs) ErrorJSON(paste0("PCA failed: ", e$nconv, " of ", npcs, " eigenvectors converged."))
+    o      <- order(e$values, decreasing = TRUE)
+    lambda <- e$values[o]
+    V      <- e$vectors[, o, drop = FALSE]
+    message("RSpectra::eigs_sym: ", n_kept, " features, ", e$niter, " restarts, ", e$nops, " matrix-vector products")
+  }
+  rm(XtX, e)
+  sgn <- sign(V[cbind(max.col(abs(t(V)), ties.method = "first"), seq_len(npcs))])
+  V   <- V * rep(sgn, each = n_kept)
+  d   <- sqrt(pmax(lambda, 0))
+
+  # X V = S'V + 1 (m'V), by cell ranges in forked workers
+  ranges <- split(seq_len(n_cells), ceiling(seq_len(n_cells) / ceiling(n_cells / (GRAM_PANELS * n_workers))))
+  XV <- matrix(0, n_cells, npcs)
+  for (w in split(ranges, ceiling(seq_along(ranges) / n_workers))) {
+    res <- parallel::mclapply(w, function(r) tryCatch(as.matrix(Matrix::crossprod(S[, r, drop = FALSE], V)),
+      error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
+      mc.cores = n_workers, mc.preschedule = TRUE)
+    for (k in seq_along(w)) {
+      r <- res[[k]]
+      if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
+      if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
+      XV[w[[k]], ] <- r
+    }
+    rm(res, r)
+    invisible(gc())
+  }
+  rm(S)
+  XV <- XV + rep(drop(crossprod(gmin, V)), each = n_cells)
+  # Same outputs as irlba's: u = X V / d, so u %*% diag(d) = X V
+  pca.results <- list(d = d, u = XV / rep(ifelse(d > 0, d, Inf), each = n_cells), XV = XV)
+  rm(XV)
+}
+rm(st)
+invisible(gc())
+
+if (n_cells < LARGE_DATA_CELLS) {
+  if (!is.null(args$seed_use)) set.seed(seed = args$seed_use)
+  pca.results <- capture_warnings(irlba::irlba(A = A, nv = npcs))
+  rm(A)
+  message("irlba: ", pca.results$iter, " restarts, ", pca.results$mprod, " matrix-vector products")
+}
+sdev <-pca.results$d / sqrt(max(1, n_cells - 1))
+cell_embeddings <- if (!isTRUE(args$weight_by_var)) pca.results$u else if (!is.null(pca.results$XV)) pca.results$XV else pca.results$u %*% diag(pca.results$d)   # (n_cells x n_pcs)
+
 # RunPCA can return fewer PCs than requested (zero-variance features are dropped, npcs is capped)
 if (ncol(cell_embeddings) < n_pcs_actual) {
   warn_env$w <- c(warn_env$w, paste0("RunPCA returned ", ncol(cell_embeddings), " PCs instead of ", n_pcs_actual, "."))
@@ -270,10 +454,9 @@ if (ncol(cell_embeddings) < n_pcs_actual) {
   result$parameters$n_pcs <- n_pcs_actual
   result$pca_sc$n_pcs     <- n_pcs_actual
 }
-stdev           <- seurat_obj[["pca"]]@stdev[seq_len(n_pcs_actual)]
+stdev           <- sdev[seq_len(n_pcs_actual)]
 variance        <- stdev^2
 # Fraction of the total variance of the input features (as scanpy's variance_ratio), not of the computed PCs only
-total_variance  <- seurat_obj[["pca"]]@misc$total.variance
 if (is.null(total_variance) || !is.finite(total_variance) || total_variance <= 0) total_variance <- sum(variance)
 variance_ratio  <- variance / total_variance
 

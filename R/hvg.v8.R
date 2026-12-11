@@ -4,7 +4,11 @@
 # Reads a LOOM file, identifies HVGs, writes a 0/1 flag per gene into /row_attrs/,
 # and writes output.json.
 #
-# Required packages: hdf5r, Seurat (>= 5.0), jsonlite, Matrix, optparse
+# The per-gene statistics of Seurat's FindVariableFeatures (vst: VST.dgCMatrix; disp/mvp: CalcDispersion with
+# FastExpMean / FastLogVMR) are summed over blocks of cells read from the Loom, in parallel forked workers, so the
+# matrix is never held in memory; the selection steps are Seurat's code applied to these statistics.
+#
+# Required packages: hdf5r, Seurat (>= 5.0), jsonlite, Matrix, matrixStats, optparse
 
 ## ── Phase 0: HELP (no library needed, runs instantly) ────────────────────────
 
@@ -28,12 +32,19 @@ Options:
   --n_top_genes      Number of top variable genes to select.     [default: 2000]
   --loess_span       Span for loess smoothing (vst only).        [default: 0.3]
   --clip_max         After standardization, values above this
-                       are clipped (vst only).                   [default: Inf]
+                       are clipped (vst only): a number, Inf (no
+                       clipping) or auto = sqrt(number of cells),
+                       Seurat's default.                         [default: auto]
   --mean_cutoff      Min and max mean expression cutoffs for
                        mvp/disp, as 'min,max' (e.g. '0.1,8').   [default: 0.1,8]
   --dispersion_cutoff  Min and max dispersion cutoffs for
                        mvp/disp, as 'min,max' (e.g. '1,Inf').   [default: 1,Inf]
   --num_bin          Number of bins for mvp.                     [default: 20]
+
+  vst uses --loess_span and --clip_max (Seurat v5 FindVariableFeatures span / clip; the former script passed them as
+  loess.span / clip.max, which Seurat ignored, so it always used span 0.3 and clip auto). As with Seurat v5 on an
+  Assay5, mvp uses 20 bins whatever --num_bin says, and disp does not use --mean_cutoff / --dispersion_cutoff.
+  The matrix is read in blocks of cells: memory does not grow with the number of cells.
 
   --help             Show this message and exit.
 
@@ -76,6 +87,9 @@ ErrorJSON <- function(message, output_path = NULL) {
 ## Constants
 LOOM_GZIP_LEVEL  <- 2L
 OUTPUT_JSON_NAME <- "output.json"
+READ_BLOCK_CELLS <- 1024L   # cells per block read from the Loom (whole 1024-cell chunks)
+GROUP_BLOCKS     <- 16L     # blocks per parallel task; tasks are merged in a fixed order (same result for any core count)
+MAX_WORKERS      <- 16L     # forked reader processes (about 0.5 GB each for 30,000 genes)
 
 CELL_ID_PATH <- "col_attrs/CellID"
 GENE_ID_PATH <- "row_attrs/_StableID"
@@ -90,7 +104,7 @@ option_list <- list(
   make_option("--assay",               type = "character", default = "RNA",   help = "Seurat assay name. [default: RNA]"),
   make_option("--n_top_genes",         type = "integer",   default = 2000L,   help = "[FindVariableFeatures] Top variable genes. [default: 2000]"),
   make_option("--loess_span",          type = "double",    default = 0.3,     help = "[FindVariableFeatures/vst] Loess span. [default: 0.3]"),
-  make_option("--clip_max",            type = "double",    default = Inf,     help = "[FindVariableFeatures/vst] Clip max. [default: Inf]"),
+  make_option("--clip_max",            type = "character", default = "auto",  help = "[FindVariableFeatures/vst] Clip max: a number, Inf, or auto = sqrt(n cells). [default: auto]"),
   make_option("--mean_cutoff",         type = "character", default = "0.1,8", help = "[FindVariableFeatures/mvp|disp] Mean cutoff 'min,max'. [default: 0.1,8]"),
   make_option("--dispersion_cutoff",   type = "character", default = "1,Inf", help = "[FindVariableFeatures/mvp|disp] Dispersion cutoff 'min,max'. [default: 1,Inf]"),
   make_option("--num_bin",             type = "integer",   default = 20L,     help = "[FindVariableFeatures/mvp] Number of bins. [default: 20]")
@@ -128,13 +142,11 @@ plot_png_path    <- file.path(plot_dir, "plot.hvg.png")
 plot_json_path   <- file.path(plot_dir, "plot.hvg.json")
 
 ## ── Phase 2: heavy imports ────────────────────────────────────────────────────
+# Seurat (and its thread pools) is not loaded: the readers below are forked processes.
 
 suppressPackageStartupMessages({
   library(hdf5r)
   library(Matrix)
-  library(Seurat)
-  library(ggplot2)
-  library(plotly)
 })
 
 seurat_version <- tryCatch(as.character(packageVersion("Seurat")), error = function(e) "0.0.0")
@@ -165,12 +177,12 @@ write_1d_integer <- function(h5, path, vec) {
 warn_env <- new.env(parent = emptyenv())
 warn_env$w <- character(0)
 
-open_loom_with_retry <- function(path, mode, max_wait = 600L) {
+open_loom_with_retry <- function(path, mode, max_wait = 600L, fail = ErrorJSON) {
   elapsed <- 0L
   repeat {
     h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
     if (!inherits(h5, "error")) return(list(h5 = h5, wait_time = elapsed))
-    if (elapsed >= max_wait) ErrorJSON(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
+    if (elapsed >= max_wait) fail(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
     Sys.sleep(1)
     elapsed <- elapsed + 1L
   }
@@ -194,7 +206,7 @@ result <- list(
   wait_time  = 0L
 )
 
-## ── Read the LOOM file ────────────────────────────────────────────────────────
+## ── Read the LOOM layout ──────────────────────────────────────────────────────
 
 ret   <- open_loom_with_retry(input_path, mode = "r")
 h5_in <- ret$h5
@@ -203,25 +215,30 @@ result$wait_time <- result$wait_time + ret$wait_time
 src_path <- sub("^/", "", args$input_meta)
 if (!h5_in$exists(src_path)) ErrorJSON(paste0("Source path '", args$input_meta, "' not found in LOOM file."))
 
-raw_mat <- h5_in[[src_path]][,]
+dims    <- h5_in[[src_path]]$dims          # hdf5r order (reversed from h5py)
 ra_len  <- h5_in[[GENE_ID_PATH]]$dims
 ca_len  <- h5_in[[CELL_ID_PATH]]$dims
-if (!is.na(ra_len) && !is.na(ca_len) && nrow(raw_mat) == ca_len && ncol(raw_mat) == ra_len) {
-  matrix_gxc <- t(raw_mat)
-} else {
-  matrix_gxc <- raw_mat
-}
-n_genes <- nrow(matrix_gxc)
-n_cells <- ncol(matrix_gxc)
-
-cell_ids <- as.character(h5_in[[CELL_ID_PATH]][])
+# Loom layout (h5py genes x cells) reads as cells x genes in hdf5r
+cells_dim1 <- length(dims) == 2 && dims[1] == ca_len && dims[2] == ra_len
+if (!cells_dim1 && !(length(dims) == 2 && dims[1] == ra_len && dims[2] == ca_len))
+  ErrorJSON(paste0("Source path '", args$input_meta, "' is not a genes x cells matrix (", paste(dims, collapse = " x "), ")."))
+n_genes <- as.integer(ra_len)
+n_cells <- as.integer(ca_len)
 gene_ids <- as.character(h5_in[[GENE_ID_PATH]][])
-rownames(matrix_gxc) <- gene_ids
-colnames(matrix_gxc) <- cell_ids
 h5_in$close_all()
 
 # Represent Inf as the string "Inf" so JSON doesn't serialize it as null
 inf_to_str <- function(v) ifelse(is.infinite(v) & v > 0, "Inf", ifelse(is.infinite(v) & v < 0, "-Inf", v))
+
+# vst clip: "auto" (or empty) = NULL, Seurat's default sqrt(number of cells); otherwise a number (Inf = no clipping)
+clip_max <- if (is.null(args$clip_max) || trimws(args$clip_max) %in% c("", "auto")) NULL else suppressWarnings(as.numeric(args$clip_max))
+if (args$method == "vst") {
+  if (!is.null(clip_max) && (is.na(clip_max) || clip_max <= 0))
+    ErrorJSON(paste0("--clip_max must be a positive number, Inf or auto, got: '", args$clip_max, "'."))
+  if (is.na(args$loess_span) || args$loess_span <= 0)
+    ErrorJSON(paste0("--loess_span must be a positive number, got: ", args$loess_span, "."))
+}
+clip_eff <- if (is.null(clip_max)) sqrt(n_cells) else clip_max   # VST.dgCMatrix: clip %||% sqrt(ncol(data))
 
 result$parameters <- list(
   loom_path        = input_path,
@@ -230,40 +247,161 @@ result$parameters <- list(
   method           = args$method,
   n_top_genes      = args$n_top_genes,
   loess_span       = if (args$method == "vst")             args$loess_span              else NULL,
-  clip_max         = if (args$method == "vst")             inf_to_str(args$clip_max)    else NULL,
+  clip_max         = if (args$method == "vst")             inf_to_str(clip_eff)         else NULL,
   mean_cutoff      = if (args$method %in% c("mvp","disp")) mean_cutoff                  else NULL,
   dispersion_cutoff= if (args$method %in% c("mvp","disp")) inf_to_str(dispersion_cutoff) else NULL,
   num_bin          = if (args$method == "mvp")             args$num_bin                 else NULL
 )
 
-## ── Create Seurat object and find variable features ───────────────────────────
+## ── Per-gene statistics streamed over cell blocks ────────────────────────────
 
-# vst reads from 'counts'; mvp/disp read from 'data'.
-# For vst: load the real matrix as counts (vst needs raw-ish counts).
-# For mvp/disp: use a zero sparse fake for counts (faster) and load the real matrix into data.
-if (args$method == "vst") {
-  sparse_counts <- suppressWarnings(Matrix(matrix_gxc, sparse = TRUE))
-  seurat_obj    <- suppressWarnings(CreateSeuratObject(counts = sparse_counts, assay = args$assay, project = "hvg_r"))
-} else {
-  fake_counts <- Matrix::Matrix(0, nrow = n_genes, ncol = n_cells, sparse = TRUE, dimnames = list(gene_ids, cell_ids))
-  seurat_obj  <- suppressWarnings(CreateSeuratObject(counts = fake_counts, assay = args$assay, project = "hvg_r"))
-  seurat_obj[[args$assay]] <- SetAssayData(seurat_obj[[args$assay]], layer = "data", new.data = matrix_gxc)
+n_threads <- suppressWarnings(as.integer(Sys.getenv("OMP_NUM_THREADS", "")))
+if (is.na(n_threads) || n_threads < 1L) n_threads <- parallel::detectCores()
+block_starts <- seq.int(1L, n_cells, by = READ_BLOCK_CELLS)
+block_groups <- split(block_starts, ceiling(seq_along(block_starts) / GROUP_BLOCKS))
+n_workers    <- max(1L, min(MAX_WORKERS, n_threads, length(block_groups)))
+
+# One block of cells as a cells x genes dgCMatrix (columns = genes), plus the per-gene maximum when asked.
+read_block <- function(ds, r0, r1, want_max) {
+  slab <- if (cells_dim1) ds[r0:r1, , drop = FALSE] else t(ds[, r0:r1, drop = FALSE])
+  list(sp = methods::as(slab, "CsparseMatrix"), max = if (want_max) matrixStats::colMaxs(slab) else NULL)
 }
 
-seurat_obj <- capture_warnings(suppressMessages(FindVariableFeatures(
-  seurat_obj,
-  assay              = args$assay,
-  selection.method   = args$method,
-  nfeatures          = args$n_top_genes,
-  loess.span         = args$loess_span,
-  clip.max           = args$clip_max,
-  mean.cutoff        = mean_cutoff,
-  dispersion.cutoff  = dispersion_cutoff,
-  num.bin            = args$num_bin,
-  verbose            = FALSE
-)))
+# Sum, mean and sum of squared deviations (M2) of f(x) per gene in one block; with mu/sd: the sum of
+# min(vmax, (x - mu) / sd)^2 over the non-zero values (SparseRowVarStd), 0 for genes with sd 0.
+block_stats <- function(b, transform = NULL, mu = NULL, sd = NULL, vmax = NULL) {
+  sp  <- b$sp
+  nb  <- as.numeric(nrow(sp))   # double: a$n * b$n in merge_stats overflows integers beyond ~46,000 cells
+  nnz <- diff(sp@p)
+  if (!is.null(transform)) sp@x <- transform(sp@x)
+  if (!is.null(mu)) {
+    z <- pmin(vmax, (sp@x - rep.int(mu, nnz)) / rep.int(sd, nnz))
+    z[rep.int(sd == 0, nnz)] <- 0
+    sp@x <- z * z
+    return(list(n = nb, Z = Matrix::colSums(sp)))
+  }
+  s <- Matrix::colSums(sp)
+  m <- s / nb
+  d <- sp@x - rep.int(m, nnz)
+  sp@x <- d * d
+  list(n = nb, S = s, mean = m, M2 = Matrix::colSums(sp) + (nb - nnz) * m^2, nnz = nnz, max = b$max)
+}
 
-hvg_names   <- VariableFeatures(seurat_obj, assay = args$assay)
+# Pairwise merge (Chan et al.) of block statistics.
+merge_stats <- function(a, b) {
+  if (is.null(a)) return(b)
+  n <- a$n + b$n
+  if (!is.null(b$Z)) return(list(n = n, Z = a$Z + b$Z))
+  delta <- b$mean - a$mean
+  list(n = n, S = a$S + b$S, mean = a$mean + delta * (b$n / n),
+       M2 = a$M2 + b$M2 + delta^2 * (a$n * b$n / n), nnz = a$nnz + b$nnz,
+       max = if (!is.null(a$max)) pmax(a$max, b$max) else NULL)
+}
+
+stream_stats <- function(want_max = FALSE, ...) {
+  task <- function(starts) tryCatch({
+    h5 <- open_loom_with_retry(input_path, mode = "r", fail = stop)$h5   # another process may hold a write lock
+    on.exit(h5$close_all())
+    ds <- h5[[src_path]]
+    acc <- NULL
+    for (r0 in starts) acc <- merge_stats(acc, block_stats(read_block(ds, r0, min(r0 + READ_BLOCK_CELLS - 1L, n_cells), want_max), ...))
+    acc
+  }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error"))
+  res <- parallel::mclapply(block_groups, task, mc.cores = n_workers, mc.preschedule = TRUE)
+  for (r in res) {
+    if (is.null(r) || inherits(r, "try-error"))
+      ErrorJSON(paste0("Reading ", args$input_meta, " failed: a reader process stopped (out of memory?)."))
+    if (inherits(r, "block_error")) ErrorJSON(paste0("Reading ", args$input_meta, " failed: ", r$message))
+  }
+  Reduce(merge_stats, res, NULL)
+}
+
+## ── FindVariableFeatures (Seurat v5, Assay5) from the statistics ─────────────
+
+# vst: VST.dgCMatrix with span = --loess_span and clip = --clip_max (FindVariableFeatures.StdAssay's span / clip).
+find_vst <- function() {
+  st <- stream_stats(want_max = TRUE)
+  hvf.info <- data.frame(mean = st$S / n_cells, variance = st$M2 / (n_cells - 1))
+  hvf.info$variance.expected <- 0
+  not.const <- hvf.info$variance > 0
+  fit <- loess(formula = log10(x = variance) ~ log10(x = mean), data = hvf.info[not.const, , drop = TRUE], span = args$loess_span)
+  hvf.info$variance.expected[not.const] <- 10^fit$fitted
+  mu   <- hvf.info$mean
+  sd   <- sqrt(x = hvf.info$variance.expected)
+  vmax <- clip_eff
+  # Without a clipped value, sum((x - mu) / sd)^2 / (n - 1) is variance / variance.expected: no second read
+  if (any(sd > 0 & (st$max - mu) / sd > vmax)) {
+    z <- stream_stats(mu = mu, sd = sd, vmax = vmax)
+    vs <- (z$Z + (n_cells - st$nnz) * (mu / sd)^2) / (n_cells - 1)
+  } else {
+    vs <- hvf.info$variance / hvf.info$variance.expected
+  }
+  vs[sd == 0] <- 0
+  hvf.info$variance.standardized <- vs
+  hvf.info$variable <- FALSE
+  hvf.info$rank <- NA
+  vf <- head(x = order(hvf.info$variance.standardized, decreasing = TRUE), n = args$n_top_genes)
+  hvf.info$variable[vf] <- TRUE
+  hvf.info$rank[vf] <- seq_along(along.with = vf)
+  rownames(hvf.info) <- gene_ids
+  hvf.info
+}
+
+# CalcDispersion with FastExpMean / FastLogVMR: mean and variance of expm1(data).
+calc_dispersion <- function(num.bin) {
+  st <- stream_stats(transform = expm1)
+  rm <- st$S / n_cells
+  feature.mean       <- log1p(rm)
+  feature.dispersion <- log(x = (st$M2 / (n_cells - 1)) / rm)
+  names(x = feature.mean) <- names(x = feature.dispersion) <- gene_ids
+  feature.dispersion[is.na(x = feature.dispersion)] <- 0
+  feature.mean[is.na(x = feature.mean)] <- 0
+  data.x.bin <- cut(x = feature.mean, breaks = num.bin, include.lowest = TRUE)
+  names(x = data.x.bin) <- names(x = feature.mean)
+  mean.y <- tapply(X = feature.dispersion, INDEX = data.x.bin, FUN = mean)
+  sd.y   <- tapply(X = feature.dispersion, INDEX = data.x.bin, FUN = sd)
+  feature.dispersion.scaled <- (feature.dispersion - mean.y[as.numeric(x = data.x.bin)])/sd.y[as.numeric(x = data.x.bin)]
+  names(x = feature.dispersion.scaled) <- names(x = feature.mean)
+  hvf.info <- data.frame(feature.mean, feature.dispersion, feature.dispersion.scaled)
+  rownames(x = hvf.info) <- gene_ids
+  colnames(x = hvf.info) <- paste0("mvp.", c("mean", "dispersion", "dispersion.scaled"))
+  hvf.info
+}
+
+# disp: DISP (top genes by dispersion; CalcDispersion gets --num_bin, the cutoffs are not used).
+find_disp <- function() {
+  hvf.info <- calc_dispersion(num.bin = args$num_bin)
+  hvf.info$variable <- FALSE
+  hvf.info$rank <- NA
+  vf <- head(x = order(hvf.info$mvp.dispersion, decreasing = TRUE), n = args$n_top_genes)
+  hvf.info$variable[vf] <- TRUE
+  hvf.info$rank[vf] <- seq_along(along.with = vf)
+  hvf.info
+}
+
+# mvp: MVP (calls DISP without num.bin, so 20 bins; genes within the mean and scaled-dispersion cutoffs, ranked by
+# dispersion). FindVariableFeatures.StdAssay then names the rows in assay order.
+find_mvp <- function() {
+  hvf.info <- calc_dispersion(num.bin = 20)
+  hvf.info$variable <- FALSE
+  hvf.info$rank <- NA
+  hvf.info <- hvf.info[order(hvf.info$mvp.dispersion, decreasing = TRUE), , drop = FALSE]
+  means.use <- (hvf.info[, 1] > mean_cutoff[1]) & (hvf.info[, 1] < mean_cutoff[2])
+  dispersions.use <- (hvf.info[, 3] > dispersion_cutoff[1]) & (hvf.info[, 3] < dispersion_cutoff[2])
+  hvf.info[which(x = means.use & dispersions.use), "variable"] <- TRUE
+  rank.rows <- rownames(x = hvf.info)[which(x = means.use & dispersions.use)]
+  selected.indices <- which(rownames(x = hvf.info) %in% rank.rows)
+  hvf.info$rank[selected.indices] <- seq_along(selected.indices)
+  hvf.info <- hvf.info[order(as.numeric(row.names(hvf.info))), ]
+  rownames(hvf.info) <- gene_ids
+  hvf.info
+}
+
+hvf_full <- capture_warnings(switch(args$method, vst = find_vst(), disp = find_disp(), mvp = find_mvp()))
+
+# VariableFeatures(nfeatures = n_top_genes): ranked genes, best first
+ranked    <- !is.na(hvf_full$rank)
+hvg_names <- head(rownames(hvf_full)[ranked][order(hvf_full$rank[ranked])], args$n_top_genes)
 hvg_flags   <- as.integer(gene_ids %in% hvg_names)
 n_hvg_found <- sum(hvg_flags)
 
@@ -299,8 +437,12 @@ if (length(warn_env$w) > 0) result$warnings <- as.list(warn_env$w)
 ## ── Generate plots ───────────────────────────────────────────────────────────
 
 tryCatch({
-  # Extract per-gene statistics from the Seurat object
-  hvf      <- HVFInfo(seurat_obj, assay = args$assay, method = args$method)
+  suppressPackageStartupMessages({
+    library(ggplot2)
+    library(plotly)
+  })
+  # Per-gene statistics as HVFInfo returns them (without the variable / rank columns)
+  hvf      <- hvf_full[, setdiff(colnames(hvf_full), c("variable", "rank")), drop = FALSE]
   hvf$gene <- rownames(hvf)
   hvf$hvg  <- hvf$gene %in% hvg_names
 
@@ -328,7 +470,9 @@ tryCatch({
     theme_bw(base_size = 11) +
     theme(panel.grid.minor = element_blank())
 
-  # Save PNG
+  # Save PNG. Rscript --vanilla skips the site profile, so the default bitmap type is Xlib, which needs an X display
+  # ("unable to start device PNG"): use cairo.
+  options(bitmapType = "cairo")
   ggsave(plot_png_path, plot = p, width = 8, height = 6, dpi = 150)
 
   # Save plotly JSON — plotly:::to_JSON is plotly's own serializer and correctly

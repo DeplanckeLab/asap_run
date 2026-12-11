@@ -9,6 +9,8 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
 import argparse
 import json
 import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import h5py
 import numpy as np
 from pathlib import Path
@@ -22,6 +24,15 @@ LOOM_COMPRESSION       = "gzip"
 LOOM_COMPRESSION_LEVEL = 2
 LOOM_DTYPE             = "float64"  # on-disk precision: "float32" or "float64"
 OUTPUT_JSON_NAME       = "output.json"
+LARGE_DATA_CELLS       = 100_000  # from this many cells, PCA without --chunked is computed from the streamed covariance
+READ_BLOCK_CELLS       = 1024     # cells per streamed block (whole chunks along the cell axis)
+READ_THREADS           = max(1, min(16, int(_os.environ["OMP_NUM_THREADS"])))  # blocks read and inflated in parallel
+READ_QUEUE_BYTES       = 2 * 1024**3  # float64 blocks waiting in the reader queue at most
+ANNDATA_CHUNK_SIZE     = 6000     # anndata's chunked_X default, used by sc.pp.pca(chunked=True, chunk_size=None)
+EIGH_MAX_GENES         = 8192     # covariance eigenvectors by LAPACK up to this many genes, by ARPACK (Lanczos) above
+
+# Whole-chunk reads and writes from worker threads, under h5py's own global lock (loom_chunks.py).
+from loom_chunks import H5_LOCK as _H5_LOCK, chunk_decoder as _chunk_decoder
 
 _CELL_ID_PATH = "/col_attrs/CellID"
 _GENE_ID_PATH = "/row_attrs/_StableID"
@@ -81,6 +92,134 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
             _time.sleep(1)
             elapsed += 1
 
+## Streaming over cell blocks
+def _read_cells(ds: h5py.Dataset, decode, cells_first: bool, c0: int, c1: int, rows: np.ndarray) -> np.ndarray:
+    """Genes `rows` (sorted indices) of cells c0:c1 (c0 on a chunk boundary) as a C-ordered genes x cells array.
+    Chunks holding none of the genes are not read."""
+    if decode is None:
+        with _H5_LOCK:
+            blk = ds[c0:c1, :].T if cells_first else ds[:, c0:c1]
+        return np.ascontiguousarray(blk[rows])
+    n_genes = decode.ds_shape[1] if cells_first else decode.ds_shape[0]
+    cg, cc = (decode.chunks[1], decode.chunks[0]) if cells_first else decode.chunks
+    dtype = decode.dtype
+    bounds = np.searchsorted(rows, np.arange(0, n_genes + cg, cg))   # rows[bounds[i]:bounds[i + 1]] in chunk row i
+    out = np.empty((len(rows), c1 - c0), dtype=dtype)
+    for i, g0 in enumerate(range(0, n_genes, cg)):
+        j0, j1 = bounds[i], bounds[i + 1]
+        if j0 == j1:
+            continue
+        local = rows[j0:j1] - g0
+        if j1 - j0 == local[-1] - local[0] + 1:
+            local = slice(local[0], local[-1] + 1)
+        for k0 in range(c0, c1, cc):
+            k1 = min(k0 + cc, c1)
+            if cells_first:
+                out[j0:j1, k0 - c0:k1 - c0] = decode((k0, g0))[:k1 - k0, local].T
+            else:
+                out[j0:j1, k0 - c0:k1 - c0] = decode((g0, k0))[local, :k1 - k0]
+    return out
+
+def _for_cell_blocks(ds: h5py.Dataset, cells_first: bool, n_cells: int, rows: np.ndarray, fn, combine,
+                     window: int = 0) -> None:
+    """fn(c0, c1, block) on consecutive cell blocks (block: genes `rows` x cells) in worker threads; combine(c0, c1,
+    result) in the main thread, in block order. At most `window` blocks are pending (default 2 per thread)."""
+    decode = _chunk_decoder(ds)
+    cc = (ds.chunks[0] if cells_first else ds.chunks[1]) if ds.chunks else READ_BLOCK_CELLS
+    step = cc * max(1, READ_BLOCK_CELLS // cc)
+    def task(c0):
+        c1 = min(c0 + step, n_cells)
+        return c0, c1, fn(c0, c1, _read_cells(ds, decode, cells_first, c0, c1, rows))
+    starts = iter(range(0, n_cells, step))
+    with ThreadPoolExecutor(READ_THREADS) as ex:
+        pending = deque(ex.submit(task, c0) for _, c0 in zip(range(window or 2 * READ_THREADS), starts))
+        while pending:
+            combine(*pending.popleft().result())
+            c0 = next(starts, None)
+            if c0 is not None:
+                pending.append(ex.submit(task, c0))
+
+def _queue_window(n_rows: int) -> int:
+    return int(max(2, min(2 * READ_THREADS, READ_QUEUE_BYTES // (8 * n_rows * READ_BLOCK_CELLS))))
+
+def _pca_incremental(ds, cells_first: bool, n_cells: int, rows: np.ndarray, n_comps: int, chunk_size):
+    """sc.pp.pca(chunked=True) read from disk: IncrementalPCA fed with the same float64 chunks of chunk_size cells
+    (anndata's chunked_X), partial_fit over all chunks, then transform. Memory holds one chunk, not the matrix."""
+    from sklearn.decomposition import IncrementalPCA
+    chunk_size = chunk_size or ANNDATA_CHUNK_SIZE
+    pca_ = IncrementalPCA(n_components=n_comps)
+    x_pca = np.zeros((n_cells, n_comps), dtype=DEFAULT_NP_DTYPE)
+    def one_pass(consume):
+        state = {"buf": [], "n": 0, "start": 0}
+        def flush(n_take):
+            blk = np.concatenate(state["buf"], axis=1) if len(state["buf"]) > 1 else state["buf"][0]
+            # genes x cells C order, so .T is the F-ordered cells x genes slice anndata gives (adata.X = selected.T)
+            consume(state["start"], state["start"] + n_take, np.ascontiguousarray(blk[:, :n_take], dtype=DEFAULT_NP_DTYPE).T)
+            state["buf"], state["n"] = ([blk[:, n_take:]] if blk.shape[1] > n_take else []), blk.shape[1] - n_take
+            state["start"] += n_take
+        def combine(c0, c1, blk):
+            state["buf"].append(blk)
+            state["n"] += blk.shape[1]
+            while state["n"] >= chunk_size:
+                flush(chunk_size)
+        _for_cell_blocks(ds, cells_first, n_cells, rows, lambda c0, c1, b: b, combine, _queue_window(len(rows)))
+        if state["n"] > 0:
+            flush(state["n"])
+    one_pass(lambda a, b, x: pca_.partial_fit(x))
+    def put(a, b, x):
+        x_pca[a:b] = pca_.transform(x)
+    one_pass(put)
+    return x_pca, pca_.explained_variance_, pca_.explained_variance_ratio_
+
+def _pca_covariance(ds, cells_first: bool, n_cells: int, rows: np.ndarray, n_comps: int, zero_center: bool):
+    """PCA of a large matrix from its genes x genes cross-product, summed over cell blocks (scikit-learn's
+    svd_solver="covariance_eigh", which scanpy uses for out-of-core dask arrays). Two passes over the matrix, memory
+    genes^2 + cells x n_comps. zero_center=False gives TruncatedSVD (uncentered) components and variances."""
+    from scipy.linalg import blas, eigh
+    from sklearn.utils.extmath import svd_flip
+    g, n = len(rows), n_cells
+    window = _queue_window(g)
+    gram = np.zeros((g, g), order="F")   # upper triangle of X^T X
+    colsum = np.zeros(g)
+    def combine1(c0, c1, x):
+        nonlocal gram
+        gram = blas.dsyrk(1.0, x.T, beta=1.0, c=gram, trans=1, lower=0, overwrite_c=1)
+        colsum[:] += x.sum(axis=1)
+    _for_cell_blocks(ds, cells_first, n, rows, lambda c0, c1, b: b.astype(np.float64), combine1, window)
+    if not np.isfinite(colsum).all():
+        ErrorJSON("The input matrix contains NaN or infinite values: PCA needs finite values.")
+    mean = colsum / n
+    sq = gram.diagonal().copy()
+    if zero_center:   # covariance: (X^T X - n mean mean^T) / (n - 1)
+        gram = blas.dsyr(-float(n), mean, lower=0, a=gram, overwrite_a=1)
+        gram /= n - 1
+        total_var = float(np.trace(gram))
+    else:             # TruncatedSVD: ratio over the summed (biased) variances of the genes
+        total_var = float(np.sum(sq / n - mean * mean))
+    if g <= EIGH_MAX_GENES:
+        evals, evecs = eigh(gram, lower=False, subset_by_index=[g - n_comps, g - 1], driver="evr",
+                            overwrite_a=True, check_finite=False)
+    else:   # LAPACK reduces the whole matrix (O(genes^3)); ARPACK needs only products with its upper triangle
+        from scipy.sparse.linalg import LinearOperator, eigsh
+        op = LinearOperator((g, g), matvec=lambda v: blas.dsymv(1.0, gram, np.ravel(v), lower=0), dtype=np.float64)
+        evals, evecs = eigsh(op, k=n_comps, which="LA", tol=0, v0=np.random.RandomState(0).uniform(-1, 1, g))
+        order = np.argsort(evals)
+        evals, evecs = evals[order], evecs[:, order]
+    del gram
+    evals, evecs = evals[::-1].copy(), evecs[:, ::-1]
+    evals[evals < 0.0] = 0.0
+    _, comps = svd_flip(None, np.ascontiguousarray(evecs.T), u_based_decision=False)
+    shift = mean @ comps.T if zero_center else None
+    x_pca = np.empty((n, n_comps), dtype=DEFAULT_NP_DTYPE)
+    def combine2(c0, c1, x):
+        y = x.T @ comps.T
+        if shift is not None:
+            y -= shift
+        x_pca[c0:c1] = y
+    _for_cell_blocks(ds, cells_first, n, rows, lambda c0, c1, b: b.astype(np.float64), combine2, window)
+    variance = evals if zero_center else np.var(x_pca, axis=0)
+    return x_pca, variance, variance / total_var
+
 ## Main PCA function
 def pca(args):
     input_path = Path(args.f).resolve()
@@ -96,7 +235,6 @@ def pca(args):
         ErrorJSON(f"--output_meta must start with / (e.g. /col_attrs/pca), got: {args.output_meta!r}")
 
     try:
-        import scanpy as sc
         from importlib.metadata import version as _pkg_version
         tool_version = _pkg_version("scanpy")
     except ImportError:
@@ -126,11 +264,9 @@ def pca(args):
         s0, s1 = int(node.shape[0]), int(node.shape[1])
         ra_len = f_in[_GENE_ID_PATH].shape[0]
         ca_len = f_in[_CELL_ID_PATH].shape[0]
-        cells_first = s0 == ca_len and s1 == ra_len   # matrix stored cells×genes (else canonical genes×cells)
+        # matrix stored cells x genes (else canonical genes x cells); a square matrix is genes x cells
+        cells_first = s0 == ca_len and s1 == ra_len and not (s0 == ra_len and s1 == ca_len)
         n_genes, n_cells = (s1, s0) if cells_first else (s0, s1)
-
-        cell_ids = _read_string_dataset(f_in, _CELL_ID_PATH)
-        gene_ids = _read_string_dataset(f_in, _GENE_ID_PATH)
 
         # Read HVG flags if --features is provided
         if args.features:
@@ -145,30 +281,46 @@ def pca(args):
         else:
             feature_mask = np.ones(n_genes, dtype=bool)
 
-        # Load only the selected genes, block by block, into a single float64 buffer
-        # (cells x features when stored cells-first, else features x cells; same memory layout as a full read)
-        n_sel    = int(feature_mask.sum())
-        selected = np.empty((n_cells, n_sel) if cells_first else (n_sel, n_cells), dtype=DEFAULT_NP_DTYPE)
-        step = max(LOOM_CHUNK_GENES, (64 * 1024**2 // (8 * max(1, n_cells))) // LOOM_CHUNK_GENES * LOOM_CHUNK_GENES)
-        j = 0
-        for g0 in range(0, n_genes, step):
-            g1   = min(g0 + step, n_genes)
-            keep = feature_mask[g0:g1]
-            k    = int(keep.sum())
-            if k == 0:
-                continue
-            if cells_first:
-                selected[:, j:j + k] = node[:, g0:g1][:, keep]
-            else:
-                selected[j:j + k] = node[g0:g1, :][keep]
-            j += k
-        mat_cx = selected if cells_first else selected.T   # cells x selected genes (no copy)
-        del selected
+        n_features   = int(feature_mask.sum())
+        n_pcs_actual = min(args.n_pcs, n_features - 1, n_cells - 1)
+        if n_pcs_actual < args.n_pcs:
+            warnings.append(f"n_pcs capped from {args.n_pcs} to {n_pcs_actual} (min(n_features, n_cells) - 1).")
 
-    n_features   = int(feature_mask.sum())
-    n_pcs_actual = min(args.n_pcs, n_features - 1, n_cells - 1)
-    if n_pcs_actual < args.n_pcs:
-        warnings.append(f"n_pcs capped from {args.n_pcs} to {n_pcs_actual} (min(n_features, n_cells) - 1).")
+        streamed = args.chunked or n_cells >= LARGE_DATA_CELLS
+        if streamed:
+            # Read from disk in cell blocks: memory does not hold the matrix
+            rows = np.flatnonzero(feature_mask)
+            if args.chunked:
+                x_pca, variance, variance_ratio = _pca_incremental(node, cells_first, n_cells, rows, n_pcs_actual,
+                                                                   args.chunk_size)
+            else:
+                if args.svd_solver != "arpack":
+                    warnings.append(f"With {n_cells:,} cells the PCA is computed exactly from the gene covariance "
+                                    f"matrix: --svd_solver {args.svd_solver} and --random_state are not used.")
+                x_pca, variance, variance_ratio = _pca_covariance(node, cells_first, n_cells, rows, n_pcs_actual,
+                                                                  args.zero_center)
+            # sc.pp.pca returns float32 coordinates (dtype="float32")
+            cell_embeddings = x_pca.astype(np.float32).astype(DEFAULT_NP_DTYPE)
+            del x_pca
+        else:
+            # Load only the selected genes, block by block, into a single float64 buffer
+            # (cells x features when stored cells-first, else features x cells; same memory layout as a full read)
+            selected = np.empty((n_cells, n_features) if cells_first else (n_features, n_cells), dtype=DEFAULT_NP_DTYPE)
+            step = max(LOOM_CHUNK_GENES, (64 * 1024**2 // (8 * max(1, n_cells))) // LOOM_CHUNK_GENES * LOOM_CHUNK_GENES)
+            j = 0
+            for g0 in range(0, n_genes, step):
+                g1   = min(g0 + step, n_genes)
+                keep = feature_mask[g0:g1]
+                k    = int(keep.sum())
+                if k == 0:
+                    continue
+                if cells_first:
+                    selected[:, j:j + k] = node[:, g0:g1][:, keep]
+                else:
+                    selected[j:j + k] = node[g0:g1, :][keep]
+                j += k
+            mat_cx = selected if cells_first else selected.T   # cells x selected genes (no copy)
+            del selected
 
     result["parameters"] = {
         "loom_path":        str(input_path),
@@ -186,25 +338,29 @@ def pca(args):
     result["pca_sc"]["n_pcs"]      = n_pcs_actual
     result["pca_sc"]["n_features"] = n_features
 
-    # Build AnnData (cells x genes), subsetting to selected features
-    import anndata
-    adata = anndata.AnnData(X=mat_cx)
-    del mat_cx   # adata.X is now the only reference to the matrix
+    if not streamed:
+        # Build AnnData (cells x genes), subsetting to selected features
+        import anndata
+        import scanpy as sc
+        adata = anndata.AnnData(X=mat_cx)
+        del mat_cx   # adata.X is now the only reference to the matrix
 
-    sc.pp.pca(
-        adata,
-        n_comps      = n_pcs_actual,
-        zero_center  = args.zero_center,
-        svd_solver   = args.svd_solver,
-        random_state = args.random_state,
-        chunked      = args.chunked,
-        chunk_size   = args.chunk_size if args.chunked else None,
-    )
+        sc.pp.pca(
+            adata,
+            n_comps      = n_pcs_actual,
+            zero_center  = args.zero_center,
+            svd_solver   = args.svd_solver,
+            random_state = args.random_state,
+            chunked      = False,
+        )
 
-    cell_embeddings = adata.obsm["X_pca"].astype(DEFAULT_NP_DTYPE)   # (n_cells x n_pcs)
-    variance        = adata.uns["pca"]["variance"].astype(DEFAULT_NP_DTYPE)
-    variance_ratio  = adata.uns["pca"]["variance_ratio"].astype(DEFAULT_NP_DTYPE)
+        cell_embeddings = adata.obsm["X_pca"].astype(DEFAULT_NP_DTYPE)   # (n_cells x n_pcs)
+        variance        = adata.uns["pca"]["variance"]
+        variance_ratio  = adata.uns["pca"]["variance_ratio"]
+        del adata
 
+    variance       = np.asarray(variance).astype(DEFAULT_NP_DTYPE)
+    variance_ratio = np.asarray(variance_ratio).astype(DEFAULT_NP_DTYPE)
     result["pca_sc"]["variance"]       = variance.tolist()
     result["pca_sc"]["variance_ratio"] = variance_ratio.tolist()
 
@@ -253,6 +409,10 @@ Options:
   --random_state    Random seed.                              [default: 0]
   --chunked         Process in chunks (memory efficient).     [default: False]
   --chunk_size      Chunk size (only used with --chunked).    [default: None]
+
+  The matrix is read from disk in blocks of cells with --chunked (IncrementalPCA) and, from 100,000 cells, without
+  it: the PCA is then computed exactly from the gene covariance matrix (scikit-learn's covariance_eigh solver), so
+  --svd_solver and --random_state are not used.
 
   --help         Show this message and exit.
 """
