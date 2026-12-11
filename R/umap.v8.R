@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 # umap.R — UMAP on scRNA-seq data from a LOOM file using Seurat v5.
 #
-# Reads PCA cell embeddings from a LOOM file, builds a kNN graph, runs UMAP,
+# Reads PCA cell embeddings from a LOOM file, runs UMAP (uwot builds its own kNN graph),
 # appends the UMAP cell embeddings into the input LOOM, and writes output.json.
 #
 # Required packages: hdf5r, Seurat (>= 5.0), jsonlite, Matrix, optparse, ggplot2, plotly
@@ -11,8 +11,8 @@
 HELP_TEXT <- "
 UMAP Script — Seurat v5 backend
 
-Reads PCA cell embeddings from a LOOM file, runs Seurat v5 FindNeighbors +
-RunUMAP, appends UMAP embeddings directly into the input LOOM, and writes output.json.
+Reads PCA cell embeddings from a LOOM file, runs Seurat v5 RunUMAP (uwot builds
+its own kNN graph), appends UMAP embeddings directly into the input LOOM, and writes output.json.
 
 Options:
   -f / --file        Input LOOM file.                                       [required]
@@ -26,7 +26,7 @@ Options:
                      [optional, default: stdout for JSON, same dir as LOOM for plots]
   --assay            Seurat assay name.              [default: RNA]
 
-  -- FindNeighbors parameters ─────────────────────────────────────────────────────
+  -- kNN graph (built by RunUMAP / uwot) ──────────────────────────────────────────
   --n_dims           Number of PCA dimensions to use.   [default: all available]
   --n_neighbors      Number of neighbors (k) for kNN.   [default: 30]
   --metric           Distance metric for kNN.            [default: cosine]
@@ -94,10 +94,10 @@ option_list <- list(
   make_option("--output_meta",         type = "character", default = NULL,     help = "Path for UMAP embeddings (e.g. /col_attrs/umap_R_scaled_ln). [required]"),
   make_option("--method",              type = "character", default = NULL,     help = "UMAP method: RunUMAP. [required]"),
   make_option("--assay",               type = "character", default = "RNA",    help = "Seurat assay name. [default: RNA]"),
-  # FindNeighbors
-  make_option("--n_dims",              type = "integer",   default = NULL,     help = "[FindNeighbors] PCA dims to use (NULL = all). [default: NULL]"),
-  make_option("--n_neighbors",         type = "integer",   default = 30L,      help = "[FindNeighbors] k for kNN. [default: 30]"),
-  make_option("--metric",              type = "character", default = "cosine", help = "[FindNeighbors] Distance metric. [default: cosine]"),
+  # kNN graph (built by RunUMAP / uwot)
+  make_option("--n_dims",              type = "integer",   default = NULL,     help = "[RunUMAP] PCA dims to use (NULL = all). [default: NULL]"),
+  make_option("--n_neighbors",         type = "integer",   default = 30L,      help = "[RunUMAP] k for kNN. [default: 30]"),
+  make_option("--metric",              type = "character", default = "cosine", help = "[RunUMAP] Distance metric. [default: cosine]"),
   # RunUMAP
   make_option("--n_components",        type = "integer",   default = 2L,       help = "[RunUMAP] UMAP dimensions. [default: 2]"),
   make_option("--min_dist",            type = "double",    default = 0.3,      help = "[RunUMAP] Min distance. [default: 0.3]"),
@@ -255,28 +255,21 @@ fake_counts <- Matrix::Matrix(0, nrow = 1L, ncol = n_cells, sparse = TRUE,
                                dimnames = list("dummy_gene", cell_ids))
 seurat_obj  <- suppressWarnings(CreateSeuratObject(counts = fake_counts, assay = args$assay, project = "umap_r"))
 
-# Inject PCA embeddings as a DimReduc object so FindNeighbors/RunUMAP can use them.
+# Inject PCA embeddings as a DimReduc object so RunUMAP can use them.
 seurat_obj[["pca"]] <- CreateDimReducObject(
   embeddings = emb_cxp,
   key        = "PC_",
   assay      = args$assay
 )
 
-seurat_obj <- capture_warnings(suppressMessages(FindNeighbors(
-  seurat_obj,
-  reduction = "pca",
-  dims      = seq_len(n_dims),
-  k.param   = args$n_neighbors,
-  annoy.metric = args$metric,
-  verbose   = FALSE
-)))
-
+# No FindNeighbors: RunUMAP(dims=) builds its own kNN graph with uwot and never used the SNN graph FindNeighbors made,
+# which also failed above about half a million cells (std::bad_alloc). Same UMAP without it.
 seurat_obj <- capture_warnings(suppressMessages(RunUMAP(
   seurat_obj,
   reduction     = "pca",
   dims          = seq_len(n_dims),
   umap.method   = "uwot",
-  n.neighbors   = args$n_neighbors, # RunUMAP(dims=) builds its own kNN: FindNeighbors' k.param/annoy.metric do not reach it
+  n.neighbors   = args$n_neighbors,
   metric        = args$metric,
   n.components  = args$n_components,
   min.dist      = args$min_dist,
