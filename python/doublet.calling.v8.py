@@ -66,6 +66,62 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
             _time.sleep(1)
             elapsed += 1
 
+## Calling on one group of scored cells
+PER_SAMPLE_METHODS = ("top_pct", "valley", "auto")  # threshold and top_n stay global with --sample_meta
+
+def _call_group(valid_scores: np.ndarray, args, warnings: list) -> tuple[np.ndarray, Optional[float]]:
+    """Doublet calls (boolean, aligned with valid_scores: the finite scores of the group) and the threshold used."""
+    called = np.zeros(valid_scores.size, dtype=bool)
+    if args.method == "threshold":
+        called = valid_scores >= args.threshold
+        threshold_used = float(args.threshold)
+    elif args.method in ("top_n", "top_pct"):
+        n_scored = int(valid_scores.size)
+        if args.method == "top_n":
+            n_d = min(args.n_doublets, n_scored)
+        else:
+            n_d = min(round(args.doublet_rate * n_scored), n_scored)
+        top = np.argsort(valid_scores)[::-1][:n_d]
+        called[top] = True
+        # threshold_used = minimum score among called doublets
+        threshold_used = float(valid_scores[top[-1]]) if n_d > 0 else None
+    elif args.method == "valley":  # histogram valley detection on the observed score distribution
+        from scipy.signal import find_peaks
+        hist_counts, bin_edges = np.histogram(valid_scores, bins=100)
+        bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+        valleys, _ = find_peaks(-hist_counts.astype(float))
+        if len(valleys) > 0:
+            mid = (valid_scores.max() + valid_scores.min()) / 2
+            best_valley = valleys[np.argmin(np.abs(bin_centers[valleys] - mid))]
+            threshold_used = float(bin_centers[best_valley])
+        else:
+            threshold_used = float(np.mean(valid_scores) + np.std(valid_scores))
+            warnings.append("No valley found in score distribution; using mean+std fallback.")
+        called = valid_scores >= threshold_used
+    else:  # auto — skimage.filters.threshold_minimum, the function scrublet uses, but applied to the observed
+           # scores: scrublet applies it to its simulated-doublet scores, so the cutoff can differ from scrublet's own.
+        try:
+            from skimage.filters import threshold_minimum
+            threshold_used = float(threshold_minimum(valid_scores))
+        except Exception as e_thresh:
+            threshold_used = float(np.mean(valid_scores) + np.std(valid_scores))
+            warnings.append(f"skimage threshold_minimum failed ({e_thresh}); using mean+std fallback.")
+        called = valid_scores >= threshold_used
+    return called, threshold_used
+
+def _read_sample_codes(path: str, sample_meta: str, n_cells: int) -> tuple[list[str], np.ndarray]:
+    """Sample names (sorted, as doublet.scoring.v8.py) and each cell's sample index."""
+    with h5py.File(path, "r") as f:
+        if sample_meta not in f:
+            ErrorJSON(f"Sample path {sample_meta!r} not found in LOOM file.")
+        node = f[sample_meta]
+        if not isinstance(node, h5py.Dataset) or node.ndim != 1 or node.shape[0] != n_cells:
+            ErrorJSON(f"--sample_meta {sample_meta} must hold one value per cell ({n_cells}); found shape {getattr(node, 'shape', None)}.")
+        raw = node[()]
+    labels = np.array([v.decode("utf-8", errors="replace") if isinstance(v, (bytes, np.bytes_)) else str(v) for v in raw], dtype=object)
+    names, codes = np.unique(labels, return_inverse=True)
+    return [str(x) for x in names], codes.astype(np.int64)
+
 ## Main calling function
 def doublet_call(args):
     input_path = Path(args.f).resolve()
@@ -115,41 +171,32 @@ def doublet_call(args):
 
     # Apply threshold strategy
     calls = np.zeros(n_cells, dtype=np.int32)
-
-    if args.method == "threshold":
-        calls[scored & (scores >= args.threshold)] = 1
-        threshold_used = float(args.threshold)
-    elif args.method in ("top_n", "top_pct"):
-        if args.method == "top_n":
-            n_d = min(args.n_doublets, n_scored)
-        else:
-            n_d = min(round(args.doublet_rate * n_scored), n_scored)
-        top_idx = scored_idx[np.argsort(valid_scores)[::-1][:n_d]]
-        calls[top_idx] = 1
-        # threshold_used = minimum score among called doublets
-        threshold_used = float(scores[top_idx[-1]]) if n_d > 0 else None
-    elif args.method == "valley":  # histogram valley detection on the observed score distribution
-        from scipy.signal import find_peaks
-        hist_counts, bin_edges = np.histogram(valid_scores, bins=100)
-        bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-        valleys, _ = find_peaks(-hist_counts.astype(float))
-        if len(valleys) > 0:
-            mid = (valid_scores.max() + valid_scores.min()) / 2
-            best_valley = valleys[np.argmin(np.abs(bin_centers[valleys] - mid))]
-            threshold_used = float(bin_centers[best_valley])
-        else:
-            threshold_used = float(np.mean(valid_scores) + np.std(valid_scores))
-            warnings.append("No valley found in score distribution; using mean+std fallback.")
-        calls[scored & (scores >= threshold_used)] = 1
-    else:  # auto — skimage.filters.threshold_minimum, the function scrublet uses, but applied to the observed
-           # scores: scrublet applies it to its simulated-doublet scores, so the cutoff can differ from scrublet's own.
-        try:
-            from skimage.filters import threshold_minimum
-            threshold_used = float(threshold_minimum(valid_scores))
-        except Exception as e_thresh:
-            threshold_used = float(np.mean(valid_scores) + np.std(valid_scores))
-            warnings.append(f"skimage threshold_minimum failed ({e_thresh}); using mean+std fallback.")
-        calls[scored & (scores >= threshold_used)] = 1
+    samples_out = None
+    if args.sample_meta and args.method in PER_SAMPLE_METHODS:
+        # Scores computed per sample (doublet.scoring --sample_meta) are called per sample too: each sample gets its own
+        # threshold (valley, auto) or its own top fraction (top_pct).
+        names, codes = _read_sample_codes(str(input_path), args.sample_meta, n_cells)
+        samples_out = []
+        for k, name in enumerate(names):
+            idx = scored_idx[codes[scored_idx] == k]
+            n_k = int(np.sum(codes == k))
+            if idx.size == 0:
+                warnings.append(f"Sample {name!r}: no cell has a score; none was called a doublet.")
+                thr_k = None
+            else:
+                sample_warnings: list[str] = []
+                called, thr_k = _call_group(scores[idx], args, sample_warnings)
+                calls[idx[called]] = 1
+                warnings.extend(f"Sample {name!r}: {w}" for w in sample_warnings)
+            if thr_k is not None and not np.isfinite(thr_k):
+                thr_k = None
+            n_d = int(calls[codes == k].sum())
+            samples_out.append({"sample": name, "n_cells": n_k, "n_scored": int(idx.size), "threshold_used": thr_k,
+                                "n_doublets_called": n_d, "doublet_rate": round(n_d / n_k, 6) if n_k else None})
+        threshold_used = None   # one threshold per sample (in "samples")
+    else:
+        called, threshold_used = _call_group(valid_scores, args, warnings)
+        calls[scored_idx[called]] = 1
 
     if threshold_used is not None and not np.isfinite(threshold_used):
         threshold_used = None  # keep output.json valid JSON (no bare NaN)
@@ -167,10 +214,14 @@ def doublet_call(args):
         "n_doublets":             args.n_doublets,
         "doublet_rate":           args.doublet_rate,   # null unless user explicitly passed --doublet_rate
     }
+    if args.sample_meta:
+        result["parameters"]["sample_loom_path"] = args.sample_meta
     result["doublet_call"]["threshold_used"]    = threshold_used
     result["doublet_call"]["n_doublets_called"] = n_doublets
     result["doublet_call"]["n_singlets_called"] = n_singlets
     result["doublet_call"]["doublet_rate"]      = doublet_rate_actual
+    if samples_out is not None:
+        result["doublet_call"]["samples"]       = samples_out
 
     # Write binary call to LOOM
     f_rw, wt = _open_loom_with_retry(str(input_path), "r+")
@@ -215,6 +266,11 @@ Five strategies (--method):
 
 Cells with a missing (NaN) score are never called doublets.
 
+With --sample_meta (the sample column the scores were computed with,
+doublet.scoring --sample_meta), top_pct, valley and auto are applied to each
+sample on its own (one threshold per sample, listed in doublet_call.samples);
+threshold and top_n stay global.
+
 Options:
   -f                     Input LOOM file.                                   [required]
   --input_score_meta     Path to the doublet score in /col_attrs/.          [required]
@@ -228,6 +284,7 @@ Options:
   --threshold            Fixed threshold (method=threshold).
   --n_doublets           Number of doublets to call (method=top_n).
   --doublet_rate         Fraction of scored cells to call as doublets (method=top_pct).
+  --sample_meta          Path in /col_attrs/ naming the sample of each cell.  [optional]
 
   --help                 Show this message and exit.
 
@@ -253,6 +310,7 @@ def main():
     parser.add_argument("--threshold",         type=float, default=None)
     parser.add_argument("--n_doublets",        type=int,   default=None)
     parser.add_argument("--doublet_rate",      type=float, default=None)
+    parser.add_argument("--sample_meta",       default=None)
 
     args = parser.parse_args()
 
