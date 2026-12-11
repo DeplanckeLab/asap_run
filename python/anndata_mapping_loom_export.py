@@ -102,7 +102,8 @@ def read_matrix_csr_cells_by_genes(dataset, start: int | None = None, end: int |
     if hasattr(block, "toarray"):
         block = block.toarray()
     block = np.asarray(block, dtype=np.float32, order="C")
-    return sparse.csr_matrix(block.T)
+    # Same arrays as csr_matrix(block.T), which reads the block column-wise: 2-4x slower, worst for 1024 or 2048 cells.
+    return sparse.csc_matrix(block).T
 
 
 def _as_1d_strings(values) -> list[str]:

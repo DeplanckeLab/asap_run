@@ -391,25 +391,36 @@ def copy_filtered(src: h5py.Dataset, dst: h5py.Dataset, keep0: Optional[np.ndarr
     k0 = np.arange(shape[0]) if keep0 is None else keep0
     k1 = None if ndim < 2 else (np.arange(shape[1]) if keep1 is None else keep1)
     t0, t1 = _block_lengths(src)
-    for r0 in range(0, shape[0], t0):
-        r1 = min(shape[0], r0 + t0)
+    if ndim == 1:
+        for r0 in range(0, shape[0], t0):
+            r1 = min(shape[0], r0 + t0)
+            a, b = np.searchsorted(k0, r0), np.searchsorted(k0, r1)
+            if a == b: continue
+            block = src[r0:r1]
+            dst[a:b] = block if (b - a) == (r1 - r0) else block[k0[a:b] - r0]
+        return
+    row_blocks = [(r0, min(shape[0], r0 + t0)) for r0 in range(0, shape[0], t0)]
+    col_blocks = [(c0, min(shape[1], c0 + t1)) for c0 in range(0, shape[1], t1)]
+    # An output chunk that straddles two input blocks is completed by the next block of the inner loop. When rows are
+    # filtered, output chunk rows straddle input row bands: rows go in the inner loop, so the partly written chunks are
+    # still in the chunk cache when the next band completes them (else each is written, read back and written again).
+    # Per-row and per-column sums still add the blocks in the same order.
+    if keep0 is not None and keep1 is None:
+        blocks = ((r, c) for c in col_blocks for r in row_blocks)
+    else:
+        blocks = ((r, c) for r in row_blocks for c in col_blocks)
+    for (r0, r1), (c0, c1) in blocks:
         a, b = np.searchsorted(k0, r0), np.searchsorted(k0, r1)
         if a == b: continue
         rsel = None if (b - a) == (r1 - r0) else k0[a:b] - r0
-        if ndim == 1:
-            block = src[r0:r1]
-            dst[a:b] = block if rsel is None else block[rsel]
-            continue
-        for c0 in range(0, shape[1], t1):
-            c1 = min(shape[1], c0 + t1)
-            ca, cb = np.searchsorted(k1, c0), np.searchsorted(k1, c1)
-            if ca == cb: continue
-            csel = None if (cb - ca) == (c1 - c0) else k1[ca:cb] - c0
-            sub = src[r0:r1, c0:c1]
-            if rsel is not None: sub = sub[rsel]
-            if csel is not None: sub = sub[:, csel]
-            dst[a:b, ca:cb] = sub
-            if on_block is not None: on_block(sub, a, ca)
+        ca, cb = np.searchsorted(k1, c0), np.searchsorted(k1, c1)
+        if ca == cb: continue
+        csel = None if (cb - ca) == (c1 - c0) else k1[ca:cb] - c0
+        sub = src[r0:r1, c0:c1]
+        if rsel is not None: sub = sub[rsel]
+        if csel is not None: sub = sub[:, csel]
+        dst[a:b, ca:cb] = sub
+        if on_block is not None: on_block(sub, a, ca)
 
 ## Statistics of the filtered /matrix (what LoomFile.copyFloatMatrixByGene/ByCell accumulate in LoomData)
 class MatrixStats:

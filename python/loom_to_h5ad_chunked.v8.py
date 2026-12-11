@@ -281,6 +281,13 @@ def read_matrix_chunk_csr(dataset, start: int, end: int):
     return sparse.csr_matrix(block.T)
 
 
+def _aligned_cells(dataset, chunk_cells: int) -> int:
+    """Cells per block: chunk_cells rounded up to a multiple of the loom chunk width along cells, so that no chunk is
+    decompressed twice (h5py's default chunk cache, 1 MB, cannot keep a 1024 x 1024 float32 chunk between blocks)."""
+    width = int(dataset.chunks[1]) if dataset.chunks is not None and len(dataset.chunks) == 2 else 1
+    return max(width, -(-int(chunk_cells) // width) * width)
+
+
 def _init_csr_scratch(hf, name: str, n_rows: int):
     """Growing on-disk CSR buffers (avoids holding all chunk matrices in RAM)."""
     g = hf.create_group(name)
@@ -653,9 +660,10 @@ def convert_chunked(
                 for name, _path in extra_paths:
                     extra_scratches[name] = _init_csr_scratch(scratch, f"extra_{name}", n_cells)
 
-                n_chunks = (n_cells + chunk_cells - 1) // chunk_cells
-                for chunk_i, start in enumerate(range(0, n_cells, chunk_cells)):
-                    end = min(start + chunk_cells, n_cells)
+                step = _aligned_cells(x_ds, chunk_cells)
+                n_chunks = (n_cells + step - 1) // step
+                for chunk_i, start in enumerate(range(0, n_cells, step)):
+                    end = min(start + step, n_cells)
                     print(
                         f"Chunk {chunk_i + 1}/{n_chunks}: cells [{start}:{end}) "
                         f"({end - start} cells)",
