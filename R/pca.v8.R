@@ -38,7 +38,8 @@ Options:
   variance dropped, RowVar total variance, set.seed + irlba on cells x features, not centered).
   From 100,000 cells the same decomposition is computed exactly instead of with irlba: the features x features matrix
   X'X (X = cells x features, not centered, as RunPCA) is accumulated from a sparse copy of X - minimum(gene) by
-  parallel workers, its top n_pcs eigenvectors are the loadings (eigen, or RSpectra above 1000 features), and the
+  parallel workers, its top n_pcs eigenvectors are the loadings (eigen, or above 1000 features RSpectra, with its
+  matrix-vector products split over the parallel workers above 8192 features), and the
   embeddings are X %*% loadings (weight_by_var) or that divided by the singular values. Each loading vector is signed
   so that its largest entry is positive (irlba's signs are arbitrary).
 
@@ -95,6 +96,8 @@ MAX_WORKERS      <- 16L      # forked reader processes at most
 GRAM_PANELS      <- 8L       # X'X is computed in 8 gene panels per worker (bounds each worker's memory)
 FILL_BLOCKS      <- 4L       # blocks per reader task when the sparse matrix is filled (bounds the parent's buffers)
 EIGEN_FULL_MAX   <- 1000L    # up to this many features, eigen() (LAPACK); above, RSpectra::eigs_sym for the top n_pcs
+EIGS_PARALLEL_MIN <- 8192L   # above this many features, eigs_sym's matrix-vector products run in parallel workers
+                             # (below, a ~45 ms round trip to 16 workers costs more than RSpectra's own product)
 
 CELL_ID_PATH <- "col_attrs/CellID"
 GENE_ID_PATH <- "row_attrs/_StableID"
@@ -373,13 +376,14 @@ if (n_cells < LARGE_DATA_CELLS) {
   rm(sp_i, sp_x, sp_p)
   s_sum <- Matrix::rowSums(S)
 
-  # X'X by gene panels in forked workers (S is shared copy-on-write); panels hold similar numbers of non-zeros
+  # X'X by gene panels in forked workers (S is shared copy-on-write); panels hold similar numbers of non-zeros.
+  # G[[k]] = X'X[, panels[[k]]] (panels are consecutive feature ranges)
   n_panels <- min(n_kept, GRAM_PANELS * n_workers)
   panel_id <- pmin(n_panels, 1L + floor((cumsum(as.numeric(nnz_g)) - nnz_g / 2) / (nnz / n_panels)))
   panels   <- unname(split(seq_len(n_kept), panel_id))
-  XtX      <- matrix(0, n_kept, n_kept)
-  for (w in split(panels, ceiling(seq_along(panels) / n_workers))) {
-    res <- parallel::mclapply(w, function(j) tryCatch({
+  G        <- vector("list", length(panels))
+  for (w in split(seq_along(panels), ceiling(seq_along(panels) / n_workers))) {
+    res <- parallel::mclapply(panels[w], function(j) tryCatch({
       Gj <- as.matrix(Matrix::tcrossprod(S, S[j, , drop = FALSE]))
       Gj + outer(s_sum, gmin[j]) + outer(gmin, s_sum[j]) + n_cells * outer(gmin, gmin[j])
     }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
@@ -388,7 +392,7 @@ if (n_cells < LARGE_DATA_CELLS) {
       r <- res[[k]]
       if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
       if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
-      XtX[, w[[k]]] <- r
+      G[[w[k]]] <- r
     }
     rm(res, r)
     invisible(gc())
@@ -396,19 +400,59 @@ if (n_cells < LARGE_DATA_CELLS) {
 
   # Top npcs eigenvectors of X'X: the right singular vectors of X (the feature loadings)
   if (n_kept <= EIGEN_FULL_MAX) {
+    XtX <- matrix(0, n_kept, n_kept)
+    for (k in seq_along(panels)) XtX[, panels[[k]]] <- G[[k]]
+    rm(G)
     e <- eigen(XtX, symmetric = TRUE)
+    rm(XtX)
     lambda <- e$values[seq_len(npcs)]
     V      <- e$vectors[, seq_len(npcs), drop = FALSE]
     message("eigen: ", n_kept, " features")
-  } else {
+  } else if (n_kept <= EIGS_PARALLEL_MIN) {
+    # RSpectra on the whole matrix: a product takes a few ms here, less than a round trip to parallel workers
+    XtX <- matrix(0, n_kept, n_kept)
+    for (k in seq_along(panels)) XtX[, panels[[k]]] <- G[[k]]
+    rm(G)
     e <- RSpectra::eigs_sym(XtX, k = npcs, which = "LA", opts = list(maxitr = 10000L))
+    rm(XtX)
     if (e$nconv < npcs) ErrorJSON(paste0("PCA failed: ", e$nconv, " of ", npcs, " eigenvectors converged."))
     o      <- order(e$values, decreasing = TRUE)
     lambda <- e$values[o]
     V      <- e$vectors[, o, drop = FALSE]
     message("RSpectra::eigs_sym: ", n_kept, " features, ", e$niter, " restarts, ", e$nops, " matrix-vector products")
+  } else {
+    # RSpectra's own product with a dense matrix runs on one core (15 of 45 min for 29,000 features at 1M cells).
+    # Persistent forked workers hold the panels (copy-on-write, nothing copied) and each computes its rows of
+    # X'X x: y[panels[[k]]] = t(G[[k]]) %*% x, X'X being symmetric. Workers get panels with similar numbers of columns.
+    # Their number does not depend on the number of cells (n_workers does: 7 at 100,000 cells).
+    n_prod   <- max(1L, min(MAX_WORKERS, n_threads, length(panels)))
+    cols     <- lengths(panels)
+    share_id <- pmin(n_prod, 1L + floor((cumsum(as.numeric(cols)) - cols / 2) / (n_kept / n_prod)))
+    shares   <- unname(split(seq_along(panels), share_id))
+    cl <- tryCatch(parallel::makeForkCluster(length(shares)),
+                   error = function(err) ErrorJSON(paste0("PCA failed: could not start the worker processes (", conditionMessage(err), ").")))
+    # matprod "blas": no NaN scan of each panel before every product (X'X is finite); same BLAS product otherwise
+    parallel::clusterApply(cl, shares, function(s) { assign("panel_share", s, envir = globalenv()); options(matprod = "blas"); NULL })
+    share_product <- function(x) lapply(panel_share, function(k) drop(crossprod(G[[k]], x)))   # runs in a worker
+    xtx_product <- function(x, args) {
+      parts <- parallel::clusterCall(cl, share_product, x)
+      y <- numeric(n_kept)
+      for (s in seq_along(shares)) for (i in seq_along(shares[[s]])) y[panels[[shares[[s]][i]]]] <- parts[[s]][[i]]
+      y
+    }
+    t0 <- proc.time()[["elapsed"]]
+    e <- tryCatch(RSpectra::eigs_sym(xtx_product, k = npcs, n = n_kept, which = "LA", opts = list(maxitr = 10000L)),
+                  error = function(err) ErrorJSON(paste0("PCA failed: ", conditionMessage(err))))
+    parallel::stopCluster(cl)
+    rm(G, cl)
+    if (e$nconv < npcs) ErrorJSON(paste0("PCA failed: ", e$nconv, " of ", npcs, " eigenvectors converged."))
+    o      <- order(e$values, decreasing = TRUE)
+    lambda <- e$values[o]
+    V      <- e$vectors[, o, drop = FALSE]
+    message("RSpectra::eigs_sym: ", n_kept, " features, ", e$niter, " restarts, ", e$nops, " matrix-vector products in ",
+            length(shares), " workers, ", round(proc.time()[["elapsed"]] - t0), " s")
   }
-  rm(XtX, e)
+  rm(e)
   sgn <- sign(V[cbind(max.col(abs(t(V)), ties.method = "first"), seq_len(npcs))])
   V   <- V * rep(sgn, each = n_kept)
   d   <- sqrt(pmax(lambda, 0))
