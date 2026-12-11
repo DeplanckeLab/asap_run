@@ -10,8 +10,6 @@ import argparse
 import json
 import sys
 import struct
-import threading
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 import h5py
 import numpy as np
@@ -93,13 +91,8 @@ def _read_vector(f: h5py.File, path: str) -> Optional[list]:
 # touches every chunk of a 1M-cell loom. Each chunk holding a selected gene and a selected cell is read once and
 # inflated in a worker thread (zlib releases the GIL; h5py's own reads would run one at a time).
 READ_THREADS_MAX = 16
-# HDF5 calls from the reader threads, one at a time: h5py's own global lock (phil), which every h5py call takes. With a
-# separate lock, read_direct_chunk could run during another thread's h5py call and fail now and then (agent A,
-# FINDINGS.md 11:36). The threads call nothing else from h5py: the geometry is read beforehand.
-try:
-    from h5py._objects import phil as _H5_LOCK
-except ImportError:  # pragma: no cover
-    _H5_LOCK = threading.RLock()
+# Whole-chunk reads and writes from worker threads, under h5py's own global lock (loom_chunks.py).
+from loom_chunks import H5_LOCK as _H5_LOCK, chunk_decoder as _chunk_decoder
 
 
 def _read_threads() -> int:
@@ -107,34 +100,6 @@ def _read_threads() -> int:
     n = _os.environ.get("OMP_NUM_THREADS", "").strip()
     cpus = len(_os.sched_getaffinity(0)) if hasattr(_os, "sched_getaffinity") else (_os.cpu_count() or 1)
     return max(1, min(cpus, int(n) if n.isdigit() else cpus, READ_THREADS_MAX))
-
-
-def _chunk_decoder(ds: h5py.Dataset):
-    """Read one stored chunk and inflate it outside the HDF5 filter pipeline: zlib releases the GIL, so threads
-    decompress in parallel. None when the dataset uses other filters (blocks are then read with h5py slicing).
-    Same as hvg.v8.py's _chunk_decoder, with agent A's locking fix (a stored chunk that cannot be read raises)."""
-    if ds.chunks is None or ds.dtype.kind not in "fiu" or ds.dtype.byteorder == ">":
-        return None
-    dcpl = ds.id.get_create_plist()
-    filters = [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
-    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
-        return None
-    dsid, shape, dtype, fill = ds.id, ds.chunks, ds.dtype, ds.fillvalue
-    nbytes = int(np.prod(shape)) * dtype.itemsize
-    def decode(offset):
-        with _H5_LOCK:
-            try:
-                mask, raw = dsid.read_direct_chunk(offset)
-            except Exception:
-                if dsid.get_chunk_info_by_coord(offset).byte_offset is not None:
-                    raise  # a stored chunk that could not be read: never replace it by the fill value
-                raw = None  # chunk never written: fill value
-        if raw is None:
-            return np.full(shape, fill, dtype=dtype)
-        if filters and not mask & 1:
-            raw = zlib.decompress(raw, bufsize=nbytes)  # one output buffer: the GIL is released once
-        return np.frombuffer(raw, dtype=dtype).reshape(shape)
-    return decode
 
 
 def _read_selected(ds: h5py.Dataset, rows, cols, n_threads: int) -> np.ndarray:

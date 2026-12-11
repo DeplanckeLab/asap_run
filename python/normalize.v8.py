@@ -10,8 +10,6 @@ import argparse
 import json
 import math
 import sys
-import threading
-import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import h5py
@@ -81,41 +79,8 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
 READ_BLOCK_CELLS = 1024   # cells per streamed block (whole chunks along the cell axis)
 READ_THREADS     = max(1, min(16, int(_os.environ["OMP_NUM_THREADS"])))  # blocks decoded and processed in parallel
 
-# HDF5 calls from the reader threads, one at a time (the library is not thread-safe). This is h5py's own global lock,
-# which every h5py call takes: with a separate lock, read_direct_chunk could run during another thread's h5py call
-# (a dataset property, an object freed by the garbage collector) and fail now and then ("Can't read unprocessed chunk
-# data (no VOL object wrap context?)"). Threads call nothing else from h5py: the geometry is read beforehand.
-try:
-    from h5py._objects import phil as _H5_LOCK
-except ImportError:  # pragma: no cover
-    _H5_LOCK = threading.RLock()
-
-def _chunk_decoder(ds: h5py.Dataset):
-    """Read one stored chunk and inflate it outside the HDF5 filter pipeline: zlib releases the GIL, so threads
-    decompress in parallel. None when the dataset uses other filters (blocks are then read with h5py slicing).
-    The dataset geometry is attached to the function (shape, chunks, dtype) so that threads need no h5py call."""
-    if ds.chunks is None or ds.dtype.kind not in "fiu" or ds.dtype.byteorder == ">":
-        return None
-    dcpl = ds.id.get_create_plist()
-    filters = [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
-    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
-        return None
-    dsid, shape, dtype, fill = ds.id, ds.chunks, ds.dtype, ds.fillvalue
-    def decode(offset):
-        with _H5_LOCK:
-            try:
-                mask, raw = dsid.read_direct_chunk(offset)
-            except Exception:
-                if dsid.get_chunk_info_by_coord(offset).byte_offset is not None:
-                    raise   # a stored chunk that could not be read: never replace it by the fill value
-                raw = None  # chunk never written: fill value
-        if raw is None:
-            return np.full(shape, fill, dtype=dtype)
-        if filters and not mask & 1:
-            raw = zlib.decompress(raw)
-        return np.frombuffer(raw, dtype=dtype).reshape(shape)
-    decode.ds_shape, decode.chunks, decode.dtype = ds.shape, ds.chunks, ds.dtype
-    return decode
+# Whole-chunk reads and writes from worker threads, under h5py's own global lock (loom_chunks.py).
+from loom_chunks import H5_LOCK as _H5_LOCK, chunk_decoder as _chunk_decoder, deflate_chunks as _deflate_chunks, write_chunks as _write_chunks
 
 def _read_cells(ds: h5py.Dataset, decode, cells_first: bool, c0: int, c1: int) -> np.ndarray:
     """Cells c0:c1 (c0 on a chunk boundary) as a genes x cells array (a transposed view for cells x genes storage)."""
@@ -157,31 +122,6 @@ def _for_cell_blocks(ds: h5py.Dataset, cells_first: bool, n_cells: int, fn, comb
             c0 = next(starts, None)
             if c0 is not None:
                 pending.append(ex.submit(task, c0))
-
-def _deflate_chunks(blk: np.ndarray, r_off: int, c_off: int, chunks: tuple, dtype, level: int) -> list:
-    """Stored chunks of out[r_off:r_off + rows, c_off:c_off + cols] = blk (r_off, c_off on chunk boundaries; the block
-    ends on a chunk boundary or at the dataset edge): [(offset, bytes, filter_mask)], deflated as HDF5's gzip filter
-    does. Edge chunks are zero-padded to the full chunk shape, as HDF5 stores them; a chunk that does not shrink is
-    stored raw with filter_mask 1, as the optional gzip filter of h5py does."""
-    cr, cc = chunks
-    n_r, n_c = blk.shape
-    tile = np.empty((cr, cc), dtype=dtype)
-    res = []
-    for r0 in range(0, n_r, cr):
-        r1 = min(r0 + cr, n_r)
-        for k0 in range(0, n_c, cc):
-            k1 = min(k0 + cc, n_c)
-            if r1 - r0 < cr or k1 - k0 < cc:
-                tile.fill(0)
-            tile[:r1 - r0, :k1 - k0] = blk[r0:r1, k0:k1]
-            data = zlib.compress(tile, level)
-            res.append(((r_off + r0, c_off + k0), data, 0) if len(data) < tile.nbytes else ((r_off + r0, c_off + k0), tile.tobytes(), 1))
-    return res
-
-def _write_chunks(ds: h5py.Dataset, chunks: list) -> None:
-    with _H5_LOCK:
-        for off, data, mask in chunks:
-            ds.id.write_direct_chunk(off, data, filter_mask=mask)
 
 ## Normalization implementations (mirror sc.pp.normalize_total + sc.pp.log1p, one block of cells at a time)
 def _cell_totals(node: h5py.Dataset, n_genes: int, n_cells: int, cells_first: bool, exclude_highly_expressed: bool, max_fraction: float) -> np.ndarray:
