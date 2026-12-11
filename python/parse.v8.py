@@ -1163,15 +1163,45 @@ class LoomHandler:
         return get_block
 
     @staticmethod
+    def _same_dataset_values(src, dst, max_values: int = 20_000_000) -> bool:
+        """True when two datasets hold the same values (strings compared decoded, numbers by value whatever the dtype)."""
+        if not isinstance(src, h5py.Dataset) or not isinstance(dst, h5py.Dataset):
+            return False
+        def squeezed(shape):  # a scalar and a 1-element array (R writes "3.0.0" as shape (1,)) hold the same value
+            return tuple(d for d in shape if d != 1)
+        if squeezed(src.shape) != squeezed(dst.shape) or src.size > max_values or _is_compound_dataset(src) or _is_compound_dataset(dst):
+            return False
+        def flat(ds):
+            x = np.asarray(ds[()]).reshape(-1)
+            if x.dtype.kind in ("S", "O", "U"):
+                return np.array([v.decode(errors="ignore") if isinstance(v, (bytes, np.bytes_)) else str(v) for v in x], dtype=object)
+            return x
+        try:
+            a, b = flat(src), flat(dst)
+            if a.dtype == object or b.dtype == object:
+                return a.dtype == b.dtype and bool(np.all(a == b))
+            if np.issubdtype(a.dtype, np.floating) or np.issubdtype(b.dtype, np.floating):
+                # Same at float32 precision (parse may store a float64 input as float32)
+                return bool(np.allclose(a.astype(np.float64), b.astype(np.float64), rtol=1e-6, atol=0, equal_nan=True))
+            return bool(np.array_equal(a, b))
+        except (TypeError, ValueError, OSError):
+            return False
+
+    @staticmethod
     def _transfer_other_datasets(src_f: h5py.File, loom: LoomFile, result: dict, n_cells: int, n_genes: int, existing_paths: set[str]):
         """
         Transfer all other datasets from source Loom file to output Loom file.
         """
         skip_prefixes = ("/matrix",)
         
-        def should_skip(full_path: str) -> bool:
+        def should_skip(full_path: str, obj: h5py.Dataset) -> bool:
             if full_path in existing_paths:
-                result.setdefault("warnings", []).append(f"Skipping {full_path} -> {full_path} transfer: already exists.")
+                # Parse already wrote this path (CellID, Accession, Original_Gene, LOOM_SPEC_VERSION, ...). Usually from
+                # this same file (e.g. a Loom made by ASAP's integration): say nothing then; warn only if the uploaded
+                # values differ, since they are dropped.
+                if not LoomHandler._same_dataset_values(obj, loom.handle.get(full_path)):
+                    result.setdefault("warnings", []).append(
+                        f"Kept the {full_path} computed by ASAP; the uploaded file's {full_path} has different values and was not copied.")
                 return True
             for spx in skip_prefixes:
                 if full_path == spx or full_path.startswith(spx + "/"):
@@ -1220,7 +1250,7 @@ class LoomHandler:
             full_path = "/" + name if not name.startswith("/") else name
             if not isinstance(obj, h5py.Dataset):
                 return
-            if should_skip(full_path):
+            if should_skip(full_path, obj):
                 return
             try:
                 if _is_compound_dataset(obj):
