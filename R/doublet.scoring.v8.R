@@ -38,7 +38,7 @@ Options:
                            the 10x auto-formula.       [default: NULL → auto]
   --n_cores              Cores for paramSweep.         [default: 1]
   --seed_use             Random seed.                  [default: 42]
-  --sample_meta          Path in /col_attrs/ naming the sample (capture lane)
+  --sample_meta          Path in /col_attrs/ naming the capture (10x channel) of each cell
                            of each cell. DoubletFinder then runs on each sample
                            on its own (own doublet rate, PCA, pK sweep, homotypic
                            adjustment) and the results are put back in cell
@@ -403,7 +403,7 @@ read_counts <- function(ds, cells_rows, n_genes, n_cells, gene_ids, cell_ids, on
 # Refusal above DF_MAX_CELLS_WITH_DOUBLETS (what: "Sample 'x' of /col_attrs/y has n cells" or "This dataset has n cells")
 df_size_error <- function(what, extra) {
   max_cells <- ceiling(DF_MAX_CELLS_WITH_DOUBLETS * (1 - args$pN)) - 1
-  ErrorJSON(sprintf("%s%s: with pN = %s, DoubletFinder computes a distance matrix between these cells and their artificial doublets, which is limited to %s cells and doublets together, i.e. %s cells at this pN (about %.0f GiB of memory). Use scrublet, or a sample column that splits the cells more finely (e.g. the capture lane).",
+  ErrorJSON(sprintf("%s%s: with pN = %s, DoubletFinder computes a distance matrix between these cells and their artificial doublets, which is limited to %s cells and doublets together, i.e. %s cells at this pN (about %.0f GiB of memory). Use scrublet, or a \"Sample (capture)\" column that splits the cells more finely (e.g. one 10x channel per value).",
                     what, extra, format(args$pN), format(DF_MAX_CELLS_WITH_DOUBLETS, big.mark = ","),
                     format(max(0, max_cells), big.mark = ","), 2 * 8 * DF_MAX_CELLS_WITH_DOUBLETS^2 / 1024^3))
 }
@@ -453,7 +453,7 @@ if (!is.null(args$sample_meta)) {
                           format(sample_sizes[big[1]], big.mark = ",")),
                   if (length(big) > 1) sprintf(" (%d samples are above the limit)", length(big)) else "")
 } else if (n_cells >= LARGE_DATASET_MIN_CELLS) {
-  ErrorJSON(sprintf("This dataset has %s cells. From %s cells, doublets are detected in each sample separately (doublets only form between cells captured together): choose the cell metadata that names the sample or capture lane of each cell (--sample_meta) and run again.",
+  ErrorJSON(sprintf("This dataset has %s cells. From %s cells, doublets are detected in each capture separately (doublets only form between cells captured together): in the \"Sample (capture)\" field, choose the cell metadata naming the 10x channel of each cell (often the sample or batch column) and run again.",
                     format(n_cells, big.mark = ","), format(LARGE_DATASET_MIN_CELLS, big.mark = ",")))
 } else if (n_cells / (1 - args$pN) >= DF_MAX_CELLS_WITH_DOUBLETS) {
   df_size_error(sprintf("This dataset has %s cells", format(n_cells, big.mark = ",")), "")
@@ -526,7 +526,7 @@ if (is.null(sample_names)) {
   result$doublet_score$doublet_rate <- res$expected_dr
   result$doublet_score$nExp        <- res$nExp
 } else {
-  # Doublets form within one capture lane: each sample is scored on its own (own doublet rate, PCA, pK sweep,
+  # Doublets form within one capture (10x channel): each sample is scored on its own (own doublet rate, PCA, pK sweep,
   # homotypic adjustment), the largest first, in forked workers; a worker reads only its sample's cells, so peak RAM
   # follows the largest samples. DoubletFinder holds a dense (n / (1 - pN))^2 distance matrix: the number of samples
   # scored at once is bounded by SAMPLE_WORKERS_RAM.

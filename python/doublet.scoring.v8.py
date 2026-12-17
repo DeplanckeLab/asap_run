@@ -343,8 +343,9 @@ def doublet_score(args):
                 sample_names, codes = _read_sample_codes(f_in, args.sample_meta, n_cells)
             elif n_cells >= LARGE_DATASET_MIN_CELLS:
                 ErrorJSON(f"This dataset has {n_cells:,} cells. From {LARGE_DATASET_MIN_CELLS:,} cells, doublets are detected "
-                          f"in each sample separately (doublets only form between cells captured together): choose the cell "
-                          f"metadata that names the sample or capture lane of each cell (--sample_meta) and run again.")
+                          f"in each capture separately (doublets only form between cells captured together): in the "
+                          f"\"Sample (capture)\" field, choose the cell metadata naming the 10x channel of each cell (often "
+                          f"the sample or batch column) and run again.")
             if sample_names is None:
                 step = _cells_per_block(node, cells_first, n_genes)
                 parts = [_read_block(node, cells_first, c0, min(c0 + step, n_cells)) for c0 in range(0, n_cells, step)]
@@ -384,7 +385,7 @@ def doublet_score(args):
             result["doublet_score"]["threshold_auto_n_doublets"] = res["auto_n_doublets"]
             result["doublet_score"]["threshold_used"]            = res["threshold_used"]
         else:
-            # Doublets form within one capture lane: each sample is scored on its own (own expected rate, PCA, kNN and
+            # Doublets form within one capture (10x channel): each sample is scored on its own (own expected rate, PCA, kNN and
             # threshold), then scores and calls are put back in cell order.
             sizes = np.bincount(codes, minlength=len(sample_names))
             per_sample = _score_samples(scr, scratch_path, n_genes, sizes, args)
@@ -476,7 +477,7 @@ Options:
   --doublet_rate         Override auto-threshold: call top X fraction
                            of cells as doublets.              [default: None → auto]
   --random_state         Random seed.                         [default: 42]
-  --sample_meta          Path in /col_attrs/ naming the sample (capture lane)
+  --sample_meta          Path in /col_attrs/ naming the capture (10x channel) of each cell
                            of each cell. Each sample is scored on its own
                            (own expected rate, PCA, neighbours, threshold) and
                            the results are put back in cell order. A sample
