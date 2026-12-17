@@ -61,6 +61,14 @@ RUN python -m pip install --no-cache-dir --no-deps openTSNE==1.0.4
 # Remove warning message when importing rpy2
 RUN sed -i 's/^_add_warn_reticulate_hook()/#&_/' /usr/local/lib/python3.12/site-packages/rpy2/robjects/robject.py
 
+# glmGamPoi (Bioconductor 3.22) fits the negative binomial model of SCTransform v2 (normalization.v8.R). Without it,
+# sctransform falls back to fitting each gene with MASS glm.nb, slower and with "iteration limit reached" warnings.
+# Its dependencies come from install_packages.v8.2.R; installed here so that adding it does not rebuild every R package.
+RUN Rscript -e 'u <- "https://bioconductor.org/packages/3.22/bioc/src/contrib"; v <- "glmGamPoi_1.22.0.tar.gz"; \
+    try(install.packages(file.path(u, v), repos = NULL, type = "source")); \
+    if (!requireNamespace("glmGamPoi", quietly = TRUE)) install.packages(file.path(u, "Archive", "glmGamPoi", v), repos = NULL, type = "source"); \
+    stopifnot(as.character(packageVersion("glmGamPoi")) == "1.22.0")'
+
 # Copy data to image
 COPY R/*.R /srv
 COPY python/*.py /srv

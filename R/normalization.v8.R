@@ -460,6 +460,21 @@ if (!is.null(args$residual_features)) {
 
 ## ── SCTransform ───────────────────────────────────────────────────────────────
 
+# Note for the genes the SCTransform layer leaves at 0: by default (Seurat's return.only.var.genes) every gene but the
+# variable ones; otherwise, or when fewer genes than --variable_features_n are kept, the genes SCTransform drops
+# (detected in fewer than 5 cells).
+sct_missing_genes_note <- function(n_written) {
+  n_zero <- n_genes - n_written
+  all_kept <- !is.null(args$variable_features_n) && n_written < args$variable_features_n
+  if (isTRUE(args$return_only_var_genes) && !all_kept) {
+    paste0("Residuals are written for the ", format(n_written, big.mark = ","), " most variable genes, as Seurat does; the other ",
+           format(n_zero, big.mark = ","), " genes are 0 in this layer. Use it for PCA; for gene plots or DE, use a log-normalized matrix.")
+  } else {
+    paste0("Residuals are written for ", format(n_written, big.mark = ","), " genes; the other ", format(n_zero, big.mark = ","),
+           " genes, detected in fewer than 5 cells, are 0 in this layer.")
+  }
+}
+
 # SCTransform requires all cells to have at least 1 count (log_umi covariate = log(total) must be finite).
 # Zero-count cells are dropped before SCTransform and filled with 0 in the output.
 sct_zero_cells <- function(cell_totals) {
@@ -733,7 +748,7 @@ sct_streamed <- function(out) {
   feature_variance <- sort(setNames(resid_var[keep_gene], genes), decreasing = TRUE)
   top_features <- names(feature_variance)[1:min(args$variable_features_n, length(feature_variance))]
   out_genes <- if (isTRUE(args$return_only_var_genes)) top_features else genes
-  if (length(out_genes) != n_genes) warn_env$w <- c(warn_env$w, paste0("SCTransform returned residuals for ", length(out_genes), "/", n_genes, " genes. Missing genes filled with 0 in ", args$output_meta, "."))
+  if (length(out_genes) != n_genes) warn_env$w <- c(warn_env$w, sct_missing_genes_note(length(out_genes)))
 
   ## Pass 4 (blocks of 64 genes holding output genes): residuals, clipped, ScaleData (center / scale / regress), written.
   ## Only the output genes are written: the other genes read as 0 (the fill value), as do the zero-count cells.
@@ -811,8 +826,7 @@ if (args$method %in% c("LogNormalize", "CLR", "RC")) {
 
 } else if (args$method == "SCTransform") {
   if (is.null(args$n_cells) && n_cells >= SCT_SUBSAMPLE_MIN_CELLS) {   # an explicit --n_cells is always obeyed
-    args$n_cells <- SCT_SUBSAMPLE_CELLS
-    warn_env$w <- c(warn_env$w, paste0("SCTransform on ", format(n_cells, big.mark = ","), " cells: the model was fitted on ", format(SCT_SUBSAMPLE_CELLS, big.mark = ","), " cells, Seurat's default; pass --n_cells to change."))
+    args$n_cells <- SCT_SUBSAMPLE_CELLS   # Seurat's default; recorded in the run parameters (n_cells)
   }
   result$parameters <- list(loom_path = input_path, input_loom_path = args$input_meta, output_loom_path = args$output_meta, method = args$method, vst_flavor = args$vst_flavor, new_assay_name = args$new_assay_name, vars_to_regress = args$vars_to_regress, n_cells = args$n_cells, variable_features_n = args$variable_features_n, variable_features_rv_th = args$variable_features_rv_th, residual_features = args$residual_features, do_correct_umi = args$do_correct_umi, do_scale = args$do_scale, do_center = args$do_center, conserve_memory = args$conserve_memory, return_only_var_genes = args$return_only_var_genes, seed_use = args$seed_use)
   sct_streamable <- args$vst_flavor == "v2" && is.null(residual_from_loom) && !isTRUE(args$conserve_memory)
@@ -823,7 +837,7 @@ if (args$method %in% c("LogNormalize", "CLR", "RC")) {
     # Re-insert the zero-count cells dropped before SCTransform and the genes without residuals, as 0:
     # written in blocks of genes, every cell
     normalized_data <- sct$residuals
-    if (nrow(normalized_data) != n_genes) warn_env$w <- c(warn_env$w, paste0("SCTransform returned residuals for ", nrow(normalized_data), "/", n_genes, " genes. Missing genes filled with 0 in ", args$output_meta, "."))
+    if (nrow(normalized_data) != n_genes) warn_env$w <- c(warn_env$w, sct_missing_genes_note(nrow(normalized_data)))
     row_idx <- if (nrow(normalized_data) == n_genes) seq_len(n_genes) else match(gene_ids, rownames(normalized_data))
     col_idx <- match(cell_ids, colnames(normalized_data))
     have_c  <- which(!is.na(col_idx))
