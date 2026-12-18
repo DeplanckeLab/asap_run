@@ -1,6 +1,53 @@
 #!/usr/bin/env Rscript
 # doublet_score.R — Doublet scoring from a LOOM file using DoubletFinder.
 
+## File locks of the project Loom: a copy of loom_lock.R (see there), first, before hdf5r loads. Kept inline because
+## asap_web mounts this script alone over older asap_run images (Basic.asap_run_script_overlay_mount_args), which
+## have no /srv/loom_lock.R. Keep both in sync.
+Sys.setenv(HDF5_USE_FILE_LOCKING = "FALSE")
+
+LOOM_WRITE_LOCKS <- new.env()
+
+# TRUE once no job writes path (waits up to max_wait seconds), FALSE if one still does.
+loom_wait_no_writer <- function(path, max_wait) {
+  key <- normalizePath(path, mustWork = FALSE)
+  if (!is.null(LOOM_WRITE_LOCKS[[key]])) return(TRUE) # this script holds the write lock
+  status <- suppressWarnings(system2("flock", c("-s", "-w", as.character(max_wait), shQuote(path), "true"),
+                                     stdout = FALSE, stderr = FALSE))
+  identical(as.integer(status), 0L)
+}
+
+# Takes the exclusive lock of path for the rest of the script (a flock process holds it while its stdin, a pipe from
+# R, stays open). TRUE once held, FALSE if other jobs kept the file for max_wait seconds.
+loom_lock_for_writing <- function(path, max_wait) {
+  key <- normalizePath(path, mustWork = FALSE)
+  if (!is.null(LOOM_WRITE_LOCKS[[key]])) return(TRUE)
+  p <- processx::process$new("flock", c("-x", "-o", "-w", as.character(max_wait), path, "sh", "-c", "echo locked; exec cat >/dev/null"),
+                             stdin = "|", stdout = "|", stderr = NULL, cleanup = TRUE)
+  repeat {
+    p$poll_io(1000)
+    if (any(p$read_output_lines() == "locked")) {
+      LOOM_WRITE_LOCKS[[key]] <- p
+      return(TRUE)
+    }
+    if (!p$is_alive()) return(FALSE)
+  }
+}
+
+# Lock step before opening path in an hdf5r mode; returns the seconds waited, or calls fail(message).
+loom_lock <- function(path, mode, max_wait = 14400L, fail = stop) {
+  start <- Sys.time()
+  ok <- if (mode == "r") {
+    loom_wait_no_writer(path, max_wait)
+  } else if (mode %in% c("r+", "a") && file.exists(path)) {
+    loom_lock_for_writing(path, max_wait)
+  } else {
+    TRUE # "w", "w-", "x": a new file no other job uses
+  }
+  if (!ok) fail(paste0("Could not open '", path, "' in mode '", mode, "' after ", max_wait, "s (locked by another job)"))
+  as.integer(round(as.numeric(difftime(Sys.time(), start, units = "secs"))))
+}
+
 HELP_TEXT <- "
 Doublet Score Script — DoubletFinder backend
 
@@ -191,14 +238,13 @@ write_1d_integer <- function(h5, path, vec) {
 
 warn_env <- new.env(parent = emptyenv()); warn_env$w <- character(0)
 
-open_loom_with_retry <- function(path, mode, max_wait = 14400L) {
-  elapsed <- 0L
-  repeat {
-    h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
-    if (!inherits(h5, "error")) return(list(h5 = h5, wait_time = elapsed))
-    if (elapsed >= max_wait) ErrorJSON(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
-    Sys.sleep(1); elapsed <- elapsed + 1L
-  }
+open_loom_with_retry <- function(path, mode, max_wait = 14400L, fail = ErrorJSON) {
+  # Waits for the lock (loom_lock.R: a read waits while another job writes, a write takes the exclusive lock), then
+  # opens the file without the HDF5 lock. Returns list(h5 = H5File, wait_time = seconds waited).
+  waited <- loom_lock(path, mode, max_wait, fail)
+  h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
+  if (inherits(h5, "error")) fail(paste0("Could not open '", path, "' in mode '", mode, "': ", conditionMessage(h5)))
+  list(h5 = h5, wait_time = waited)
 }
 
 capture_warnings <- function(expr) {

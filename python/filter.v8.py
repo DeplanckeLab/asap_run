@@ -288,7 +288,8 @@ def open_input_loom(path: str) -> h5py.File:
     waited = 0
     while True:
         try:
-            f = h5py.File(path, "r")
+            h5py.File(path, "r").close() # waits while another job writes (lock error below)
+            f = h5py.File(path, "r", locking=False) # then reads without holding the lock: an hour-long copy must not block writers
             break
         except OSError as e:
             if not _is_lock_error(e):
@@ -488,6 +489,20 @@ class LoomFilter:
         self.meta: list[dict] = []
         self.warnings: list[str] = []
         self.stats = MatrixStats(keep_rows.shape[0], keep_cols.shape[0], gene_stats=gene_stats, cell_stats=not gene_stats)
+        # Every object of the input is opened now. The input is read without holding the HDF5 lock, so another job may
+        # add datasets to its groups during the copy (an hour at 1M cells); names looked up then could hit group
+        # metadata half rewritten. Open handles keep pointing to the objects as they were.
+        self.children: dict[str, list[tuple[str, Any]]] = {}
+        def visit(name: str, obj: Any) -> None:
+            parent, _, base = ("/" + name).rpartition("/")
+            self.children.setdefault(parent or "/", []).append((base, obj))
+        src.visititems(visit)
+        for kids in self.children.values():
+            kids.sort(key=lambda kv: kv[0])
+
+    def child(self, group_path: str, name: str) -> Any:
+        """The object name of the group at group_path, from the snapshot (None if absent)."""
+        return next((obj for n, obj in self.children.get(group_path, []) if n == name), None)
 
     def write(self, out_path: str) -> None:
         with h5py.File(out_path, "w", rdcc_nbytes=OUTPUT_CHUNK_CACHE, rdcc_nslots=100003) as dst:
@@ -497,18 +512,18 @@ class LoomFilter:
             for g in ("col_attrs", "row_attrs", "layers", "row_graphs", "col_graphs"):
                 dst.require_group(g)
             # Main matrix, with the statistics
-            self.copy_expression_matrix("/matrix", self.src["matrix"], dst, self.stats)
+            self.copy_expression_matrix("/matrix", self.child("/", "matrix"), dst, self.stats)
             # Metadata
             for group, on in self.GROUPS:
-                if isinstance(self.src.get(group), h5py.Group):
-                    self.copy_group(self.src[group], dst, on)
+                if isinstance(self.child("/", group), h5py.Group):
+                    self.copy_group(self.child("/", group), dst, on)
             self.copy_graphs(dst)
 
     def copy_graphs(self, dst: h5py.File) -> None:
         """Loom graphs are edge lists a -> b (weight w) of row (gene) or col (cell) indexes: keep the edges whose
         two ends are kept, renumbered to the output indexes. Not listed in output.json (as parse.v8.py)."""
         for gname, on in GRAPH_GROUPS:
-            grp = self.src.get(gname)
+            grp = self.child("/", gname)
             if not isinstance(grp, h5py.Group):
                 continue
             filtered = self.filter_rows if on == "GENE" else self.filter_cols
@@ -516,16 +531,12 @@ class LoomFilter:
             n_axis = self.n_genes if on == "GENE" else self.n_cells
             new_index = np.full(n_axis, -1, dtype=np.int64)
             new_index[keep] = np.arange(keep.shape[0], dtype=np.int64)
-            for name in sorted(grp.keys()):
+            for name, obj in self.children.get(f"/{gname}", []):
                 path = f"/{gname}/{name}"
-                try:
-                    obj = grp[name]
-                except (KeyError, OSError):
-                    continue
                 if not filtered:
                     self.src.copy(obj, dst[gname], name=name)
                     continue
-                edges = self._graph_edges(obj)
+                edges = self._graph_edges(obj, self.child(path, "a"), self.child(path, "b"))
                 if edges is None:
                     self.warnings.append(f"{path} was not copied: only graphs stored as Loom edge lists (a, b, w) can be filtered")
                     continue
@@ -537,8 +548,7 @@ class LoomFilter:
                 kept = (na >= 0) & (nb >= 0)
                 out = dst[gname].create_group(name)
                 copy_attrs(obj, out)
-                for key in sorted(obj.keys()):
-                    ds = obj[key]
+                for key, ds in self.children.get(path, []):
                     if key == "a": values = na[kept]
                     elif key == "b": values = nb[kept]
                     elif isinstance(ds, h5py.Dataset) and ds.shape == (a.shape[0],): values = ds[()][kept] # w and any per-edge value
@@ -549,21 +559,16 @@ class LoomFilter:
                     copy_attrs(ds, out[key])
 
     @staticmethod
-    def _graph_edges(obj: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    def _graph_edges(obj: Any, a: Any, b: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """(a, b) as int64 arrays when obj is a Loom graph group with 1D integer a and b of the same length."""
         if not isinstance(obj, h5py.Group): return None
-        a, b = obj.get("a"), obj.get("b")
         if not (isinstance(a, h5py.Dataset) and isinstance(b, h5py.Dataset)): return None
         if a.ndim != 1 or a.shape != b.shape or a.dtype.kind not in "iu" or b.dtype.kind not in "iu": return None
         return a[()].astype(np.int64), b[()].astype(np.int64)
 
     def copy_group(self, grp: h5py.Group, dst: h5py.File, on: str) -> None:
-        for name in sorted(grp.keys()):
+        for name, obj in self.children.get(grp.name, []):
             path = f"{grp.name}/{name}"
-            try:
-                obj = grp[name]
-            except (KeyError, OSError): # dangling soft/external link
-                continue
             if isinstance(obj, h5py.Group):
                 copy_attrs(obj, dst.require_group(path))
                 self.copy_group(obj, dst, on)

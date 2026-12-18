@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 # integration.v8.R — Integrate N LOOM files into a single LOOM (v8 pipeline).
 #
-# Fully self-contained (no source() of other pipeline scripts). R counterpart to
+# Self-contained except for loom_lock.R (file locks shared by the v8 R scripts). R counterpart to
 # integration.v8.py.
 #
 # Workflow:
@@ -34,6 +34,9 @@
 # Seurat v5 IntegrateLayers is used for --method cca / rpca.
 
 ## ── Phase 0: HELP ─────────────────────────────────────────────────────────────
+
+local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE) # loom_lock.R first: it turns the HDF5 lock off before hdf5r loads
+  source(file.path(if (length(f)) dirname(sub("^--file=", "", f[1])) else "/srv", "loom_lock.R")) })
 
 HELP_TEXT <- "
 Integration Script (single-cell) — Seurat backend
@@ -246,8 +249,14 @@ list_attr_keys <- function(h5, group, expected_len) {
 
 ## ── Read header/metadata from each input LOOM ────────────────────────────────
 
+# An input Loom opened for reading once no job writes to it (loom_lock.R), without holding the lock.
+h5_read <- function(loom_path) {
+  loom_lock(loom_path, "r", 14400L, ErrorJSON)
+  H5File$new(loom_path, mode = "r")
+}
+
 read_loom_header <- function(loom_path) {
-  h5 <- tryCatch(H5File$new(loom_path, mode = "r"), error = function(e) ErrorJSON(paste0("Could not open '", loom_path, "': ", conditionMessage(e))))
+  h5 <- tryCatch(h5_read(loom_path), error = function(e) ErrorJSON(paste0("Could not open '", loom_path, "': ", conditionMessage(e))))
   on.exit({ try(h5$close_all(), silent = TRUE) })
   if (!h5$exists("matrix")) ErrorJSON(paste0("'", loom_path, "': /matrix not found."))
   d         <- h5[["matrix"]]$dims     # hdf5r reverses: dims[1]=n_cells, dims[2]=n_genes
@@ -265,7 +274,7 @@ read_loom_header <- function(loom_path) {
 }
 
 read_attr_vec <- function(loom_path, path) {
-  h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
+  h5 <- h5_read(loom_path); on.exit({ try(h5$close_all(), silent = TRUE) })
   v <- h5[[path]][]
   if (is.raw(v) || is.character(v)) decode_strings(v) else v
 }
@@ -320,7 +329,7 @@ nnz_read <- new.env(parent = emptyenv()); nnz_read$n <- 0; nnz_read$cells <- 0
 # keep_idx: the gene columns to read. sum_map (optional): sparse length(keep_idx) x n_out 0/1 matrix that adds the
 # columns of one gene together; applied per cell block so that only the summed, sparse block is kept.
 read_matrix_subset <- function(loom_path, keep_idx, sum_map = NULL) {
-  h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
+  h5 <- h5_read(loom_path); on.exit({ try(h5$close_all(), silent = TRUE) })
   ds <- h5[["matrix"]]
   nc <- as.integer(ds$dims[1])           # reversed dims: [1]=n_cells, [2]=n_genes_total
   # Read in contiguous cell-blocks, subsetting genes in memory. hdf5r scattered
@@ -352,7 +361,7 @@ read_matrix_subset <- function(loom_path, keep_idx, sum_map = NULL) {
 # stored as uint32 (bit-packed, about 1.4 bytes per non-zero), any other as float. Returns the part folders.
 count_state <- new.env(parent = emptyenv()); count_state$all_counts <- TRUE
 read_matrix_to_bpcells <- function(loom_path, keep_idx, sum_map, gene_names, cell_names, part_prefix) {
-  h5 <- H5File$new(loom_path, mode = "r"); on.exit({ try(h5$close_all(), silent = TRUE) })
+  h5 <- h5_read(loom_path); on.exit({ try(h5$close_all(), silent = TRUE) })
   ds <- h5[["matrix"]]
   nc <- as.integer(ds$dims[1])
   n_blk <- ceiling(nc / READ_BLOCK_CELLS)
@@ -508,7 +517,7 @@ for (i in seq_along(headers)) {
 
   if (!is.na(bp) && bp != "null" && nzchar(bp)) {
     bpath <- sub("^/", "", bp)
-    h5 <- H5File$new(h$loom_path, mode = "r")
+    h5 <- h5_read(h$loom_path)
     if (!h5$exists(bpath)) { h5$close_all(); ErrorJSON(paste0("Batch path '", bp, "' not found in '", h$loom_path, "'.")) }
     b_vec <- decode_strings(h5[[bpath]][]); h5$close_all()
     if (length(b_vec) != h$n_cells) ErrorJSON(paste0("Batch '", bp, "' length ", length(b_vec), " != ", h$n_cells, " cells in '", h$loom_path, "'."))

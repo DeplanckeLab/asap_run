@@ -10,6 +10,9 @@
 
 ## ── Phase 0: HELP (no library needed, runs instantly) ────────────────────────
 
+local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE) # loom_lock.R first: it turns the HDF5 lock off before hdf5r loads
+  source(file.path(if (length(f)) dirname(sub("^--file=", "", f[1])) else "/srv", "loom_lock.R")) })
+
 HELP_TEXT <- "
 Scaling Script — Seurat v5 backend
 
@@ -253,18 +256,13 @@ warn_env$w <- character(0)
 
 ## ── LOOM file lock retry helper ─────────────────────────────────────────────
 
-open_loom_with_retry <- function(path, mode, max_wait = 14400L) {
-  # Try to open the LOOM file in the requested mode.
-  # If the file is locked by another process, retry every second for up to max_wait seconds.
-  # Returns a list: h5 = H5File object, wait_time = seconds waited.
-  elapsed <- 0L
-  repeat {
-    h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
-    if (!inherits(h5, "error")) return(list(h5 = h5, wait_time = elapsed))
-    if (elapsed >= max_wait) ErrorJSON(paste0("Could not open '", path, "' in mode '", mode, "' after ", max_wait, "s: ", conditionMessage(h5)))
-    Sys.sleep(1)
-    elapsed <- elapsed + 1L
-  }
+open_loom_with_retry <- function(path, mode, max_wait = 14400L, fail = ErrorJSON) {
+  # Waits for the lock (loom_lock.R: a read waits while another job writes, a write takes the exclusive lock), then
+  # opens the file without the HDF5 lock. Returns list(h5 = H5File, wait_time = seconds waited).
+  waited <- loom_lock(path, mode, max_wait, fail)
+  h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
+  if (inherits(h5, "error")) fail(paste0("Could not open '", path, "' in mode '", mode, "': ", conditionMessage(h5)))
+  list(h5 = h5, wait_time = waited)
 }
 
 ## ── Result skeleton ───────────────────────────────────────────────────────────

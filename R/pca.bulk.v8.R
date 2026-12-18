@@ -8,6 +8,9 @@
 
 ## ── Phase 0: HELP (no library needed, runs instantly) ────────────────────────
 
+local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE) # loom_lock.R first: it turns the HDF5 lock off before hdf5r loads
+  source(file.path(if (length(f)) dirname(sub("^--file=", "", f[1])) else "/srv", "loom_lock.R")) })
+
 HELP_TEXT <- "
 PCA — bulk RNA-seq
 
@@ -58,14 +61,8 @@ ErrorJSON <- function(message, output_path = NULL) {
 # Open the loom, waiting while another process holds its HDF5 file lock: several runs of a project can use the same loom
 # at the same time (e.g. normalization and gene filtering). Any other error is raised at once.
 h5_open_wait <- function(path, mode, max_wait = 14400) {
-  start <- Sys.time()
-  repeat {
-    h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
-    if (!inherits(h5, "error")) return(h5)
-    waited <- as.numeric(difftime(Sys.time(), start, units = "secs"))
-    if (!grepl("lock", conditionMessage(h5), ignore.case = TRUE) || waited >= max_wait) stop(h5)
-    Sys.sleep(2)
-  }
+  loom_lock(path, mode, max_wait, stop) # loom_lock.R: waits for writers (read) or takes the exclusive lock (write)
+  H5File$new(path, mode = mode)
 }
 
 LOOM_CHUNK_CELLS <- 1024L

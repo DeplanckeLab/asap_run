@@ -9,6 +9,9 @@
 
 ## ── Phase 0: HELP (no library needed, runs instantly) ────────────────────────
 
+local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE) # loom_lock.R first: it turns the HDF5 lock off before hdf5r loads
+  source(file.path(if (length(f)) dirname(sub("^--file=", "", f[1])) else "/srv", "loom_lock.R")) })
+
 HELP_TEXT <- "
 Clustering Script — Seurat v5 backend
 
@@ -169,15 +172,13 @@ write_1d_integer <- function(h5, path, vec) {
 warn_env <- new.env(parent = emptyenv())
 warn_env$w <- character(0)
 
-open_loom_with_retry <- function(path, mode, max_wait = 14400L) {
-  elapsed <- 0L
-  repeat {
-    h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
-    if (!inherits(h5, "error")) return(list(h5 = h5, wait_time = elapsed))
-    if (elapsed >= max_wait) ErrorJSON(paste0("Could not open '", path, "' after ", max_wait, "s: ", conditionMessage(h5)))
-    Sys.sleep(1)
-    elapsed <- elapsed + 1L
-  }
+open_loom_with_retry <- function(path, mode, max_wait = 14400L, fail = ErrorJSON) {
+  # Waits for the lock (loom_lock.R: a read waits while another job writes, a write takes the exclusive lock), then
+  # opens the file without the HDF5 lock. Returns list(h5 = H5File, wait_time = seconds waited).
+  waited <- loom_lock(path, mode, max_wait, fail)
+  h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)
+  if (inherits(h5, "error")) fail(paste0("Could not open '", path, "' in mode '", mode, "': ", conditionMessage(h5)))
+  list(h5 = h5, wait_time = waited)
 }
 
 capture_warnings <- function(expr) {

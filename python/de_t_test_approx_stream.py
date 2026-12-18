@@ -209,6 +209,9 @@ def open_h5_with_retry(path, mode: str = "r", max_wait: int = 14400) -> h5py.Fil
     elapsed = 0
     while True:
         try:
+            if mode == "r":  # once no job writes, read without holding the lock: a long read must not block writers
+                h5py.File(path, "r").close()
+                return h5py.File(path, "r", locking=False)
             return h5py.File(path, mode)
         except BlockingIOError:  # HDF5 file lock held by another process; other errors fail immediately
             if elapsed >= max_wait:

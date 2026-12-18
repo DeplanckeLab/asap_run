@@ -59,6 +59,9 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 14400) -> tuple:
     elapsed = 0
     while True:
         try:
+            if mode == "r":  # once no job writes, read without holding the lock: a long read must not block writers
+                h5py.File(path, "r").close()
+                return h5py.File(path, "r", locking=False), elapsed
             return h5py.File(path, mode), elapsed
         except OSError as e:
             text = str(e).lower()
@@ -114,7 +117,8 @@ def _call_group(valid_scores: np.ndarray, args, warnings: list) -> tuple[np.ndar
 
 def _read_sample_codes(path: str, sample_meta: str, n_cells: int) -> tuple[list[str], np.ndarray]:
     """Sample names (sorted, as doublet.scoring.v8.py) and each cell's sample index."""
-    with h5py.File(path, "r") as f:
+    f, _ = _open_loom_with_retry(path, "r")
+    with f:
         if sample_meta not in f:
             ErrorJSON(f"Sample path {sample_meta!r} not found in LOOM file.")
         node = f[sample_meta]

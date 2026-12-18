@@ -104,7 +104,11 @@ class LoomHandler:
 
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
-                self._file = h5py.File(self._path, self._mode)
+                if self._mode == "r":  # once no job writes, read without holding the lock: a long read must not block writers
+                    h5py.File(self._path, "r").close()
+                    self._file = h5py.File(self._path, "r", locking=False)
+                else:
+                    self._file = h5py.File(self._path, self._mode)
                 return
             except BlockingIOError:
                 # File is locked — wait and retry
