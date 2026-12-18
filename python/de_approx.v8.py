@@ -1592,8 +1592,9 @@ def run(args: argparse.Namespace) -> None:
 
     data_warnings: list = []
 
-    if not is_count_table:
-        data_warnings.append("Data is assumed to be logged. If it's not the case, logFC could be wrong.")
+    lt_warning = _log_transform_warning(is_count_table, getattr(args, "log_transform", None))
+    if lt_warning:
+        data_warnings.append(lt_warning)
 
     preview_active, preview_fr, preview_seed, preview_min_cells, preview_max_cells = _preview_parse_args(args)
     rng = np.random.default_rng(preview_seed)
@@ -2419,6 +2420,23 @@ def _load_cell_universe_mask(path: str | None, mode: str | None, n_cells: int) -
         ErrorJSON("Cell universe is empty after applying filtered_in/out mask")
     return mask
 
+
+# Fold changes assume natural-log (log1p) input. asap_web passes the input's recorded log transformation
+# (--log-transform none|log10|log2|ln; anything else, or no flag, is unknown).
+def _log_transform_warning(is_count_table: bool, log_transform) -> str | None:
+    if is_count_table:
+        return None
+    lt = str(log_transform or "").strip().lower()
+    if lt == "ln":
+        return None
+    if lt in ("log2", "log10"):
+        return (f"The input matrix is {lt}-transformed, but fold changes assume natural-log (log1p) values: they are wrong. "
+                "Use a matrix normalized with a natural log (e.g. LogNormalize).")
+    if lt == "none":
+        return ("The input matrix is neither counts nor log-transformed, but fold changes assume natural-log (log1p) values: "
+                "they are wrong. Use the counts or a log-normalized matrix.")
+    return "Fold changes assume natural-log (log1p) values; check that the input matrix is log-normalized."
+
 def _parse_bool_string(value: str, parameter_name: str) -> bool:
     """Parses a string boolean argument."""
     raw_value = value.strip().lower()
@@ -2568,6 +2586,7 @@ def main() -> None:
 
     # Flags
     parser.add_argument("--is-count",          metavar="Is count table [true|false]",     default="false",             required=False, dest="is_count")
+    parser.add_argument("--log-transform",     metavar="Input log transformation [none|log10|log2|ln|unknown]", default="unknown", required=False, dest="log_transform")
     parser.add_argument("--write-tsv",         action="store_true",                       required=False,              dest="write_tsv")
     parser.add_argument("--write-volcano",     action="store_true",                       required=False,              dest="write_volcano")
     parser.add_argument("--write-metadata",    metavar="Output metadata dataset path",    required=False,              dest="write_metadata", default=None)
