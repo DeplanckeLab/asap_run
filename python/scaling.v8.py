@@ -153,6 +153,7 @@ def scale(args):
         "method":           args.method,
         "zero_center":      args.zero_center,
         "max_value":        args.max_value,
+        "features":         args.features,
     }
 
     # Scaling is per gene, so run sc.pp.scale on one block of genes (all cells) at a time. The scaled layer is
@@ -177,6 +178,18 @@ def scale(args):
             ca_len = f_in[_CELL_ID_PATH].shape[0]
             cells_first = s0 == ca_len and s1 == ra_len   # matrix stored cells×genes (else canonical genes×cells)
             n_genes, n_cells = (s1, s0) if cells_first else (s0, s1)
+            # --features: 0/1 gene flags (an HVG output). Only those genes are scaled, as Seurat's ScaleData does with
+            # its variable features; the others are never written and read as 0, the layer's fill value.
+            feat = None
+            if args.features:
+                if args.features not in f_in:
+                    ErrorJSON(f"--features path {args.features!r} not found in LOOM file.", output_json_path)
+                flags = np.asarray(f_in[args.features][()]).ravel()
+                if flags.shape[0] != n_genes:
+                    ErrorJSON(f"--features dataset length ({flags.shape[0]}) does not match number of genes ({n_genes}).", output_json_path)
+                feat = flags == 1
+                if not feat.any():
+                    ErrorJSON("No genes selected by --features (all flags are 0).", output_json_path)
             step = _block_len(n_cells, LOOM_CHUNK_GENES)   # genes per sc.pp.scale call
 
             out = f_tmp.create_dataset("layer", shape=(n_genes, n_cells), dtype=LOOM_DTYPE,
@@ -201,18 +214,30 @@ def scale(args):
                 except Exception:
                     pass
                 x = arr.astype(DEFAULT_NP_DTYPE, copy=False) if cells_first else arr.astype(DEFAULT_NP_DTYPE, copy=False).T
-                adata = anndata.AnnData(X=x)   # cells x genes block
+                sel = None if feat is None or feat[g0:g1].all() else feat[g0:g1]
+                adata = anndata.AnnData(X=x if sel is None else x[:, sel])   # cells x genes block
                 sc.pp.scale(adata, zero_center=args.zero_center, max_value=args.max_value)
                 scaled_gxc = adata.X.T   # back to genes x cells
+                if sel is not None:
+                    full = np.zeros((g1 - g0, scaled_gxc.shape[1]), dtype=DEFAULT_NP_DTYPE)
+                    full[sel] = scaled_gxc
+                    scaled_gxc = full
                 whole = int(np.all(scaled_gxc == np.floor(scaled_gxc)))
-                return whole, _deflate_chunks(scaled_gxc, g0, 0, out_chunks, out_dtype, LOOM_COMPRESSION_LEVEL)
+                chunks = _deflate_chunks(scaled_gxc, g0, 0, out_chunks, out_dtype, LOOM_COMPRESSION_LEVEL)
+                if sel is not None:   # chunk rows without a scaled gene stay unwritten (fill value 0)
+                    cr = out_chunks[0]
+                    chunks = [c for c in chunks if sel[c[0][0] - g0:c[0][0] - g0 + cr].any()]
+                return whole, chunks
 
             is_count_scaled = 1
             with ThreadPoolExecutor(READ_THREADS) as read_pool, ThreadPoolExecutor(n_par) as scale_pool:
                 for b0 in range(0, n_genes, band):
                     b1 = min(b0 + band, n_genes)
+                    if feat is not None and not feat[b0:b1].any():
+                        continue
                     arr = _read_gene_band(node, decode, cells_first, b0, b1, read_pool)
-                    blocks = [(g0, min(g0 + step, b1)) for g0 in range(b0, b1, step)]
+                    blocks = [(g0, min(g0 + step, b1)) for g0 in range(b0, b1, step)
+                              if feat is None or feat[g0:min(g0 + step, b1)].any()]
                     jobs = [scale_pool.submit(scale_block, arr[:, g0 - b0:g1 - b0] if cells_first else arr[g0 - b0:g1 - b0, :], g0, g1)
                             for g0, g1 in blocks]
                     for job in jobs:
@@ -221,6 +246,12 @@ def scale(args):
                         _write_chunks(out, chunks)
                     del arr, jobs
 
+        if feat is not None and not feat.all():
+            n_scaled = int(feat.sum())
+            warnings.append(f"Scaled values are written for the {n_scaled:,} genes of {args.features}, as Seurat does; the other "
+                            f"{n_genes - n_scaled:,} genes are 0 in this layer. Use it for PCA; for gene plots, heatmaps or module "
+                            f"scores, use a log-normalized matrix.")
+            result["scaling"]["n_features"] = n_scaled
         # Append scaled layer into the input LOOM
         f_rw, wt = _open_loom_with_retry(str(input_path), "r+")
         result["wait_time"] += wt
@@ -282,6 +313,9 @@ Options:
   --no_zero_center  Disable centering (sets zero_center=False).
   --max_value    Clip values to this threshold after scaling.
                    [default: None → no clipping]
+  --features     LOOM /row_attrs/ dataset of 0/1 gene flags (e.g. an HVG output):
+                 only these genes are scaled, the others are 0 in the layer.
+                   [default: every gene]
 
   --help         Show this message and exit.
 
@@ -290,6 +324,7 @@ Output JSON scaling block:
   tool_version  str  — installed scanpy version
   zero_center   bool — whether mean-centering was applied
   max_value     num  — clip threshold (null if not set)
+  n_features    int  — genes scaled (only with --features selecting a subset)
 
 Output JSON metadata entry (mirrors parse_v8.py Metadata dataclass):
   name            str  — LOOM-internal path of the scaled layer (= --output_meta)
@@ -322,6 +357,7 @@ def main():
     parser.add_argument("--zero_center",    dest="zero_center", action="store_true",  default=True,  help="[default: True]")
     parser.add_argument("--no_zero_center", dest="zero_center", action="store_false",                help="Disable centering")
     parser.add_argument("--max_value",      type=float,         default=None,                        help="[default: None = no clipping]")
+    parser.add_argument("--features",       default=None,                                            help="/row_attrs/ 0/1 gene flags: scale only these genes [default: every gene]")
 
     args = parser.parse_args()
     scale(args)

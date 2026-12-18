@@ -469,7 +469,12 @@ run_blocks(out, nrow(gb), n_par,
            })
 
 n_scaled <- sum(scaled_gene)
-if (n_scaled != n_genes) warn_env$w <- c(warn_env$w, paste0("ScaleData returned scaled values for ", n_scaled, "/", n_genes, " genes. Missing genes filled with 0 in ", args$output_meta, "."))
+if (n_scaled != n_genes) {
+  warn_env$w <- c(warn_env$w, paste0("Scaled values are written for the ", format(n_scaled, big.mark = ","), " genes of ", args$features,
+                                     ", as Seurat does; the other ", format(n_genes - n_scaled, big.mark = ","), " genes are 0 in this layer. ",
+                                     "Use it for PCA; for gene plots, heatmaps or module scores, use a log-normalized matrix."))
+  result$scaling$n_features <- as.integer(n_scaled)
+}
 
 ## ── Append scaled layer into the input LOOM ──────────────────────────────────
 
