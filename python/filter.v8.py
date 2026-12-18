@@ -38,16 +38,25 @@ Differences with the Java (all deliberate, see the report of the port):
     have the /matrix shape is skipped with a warning instead of failing the run.
 """
 from __future__ import annotations
+# OpenBLAS in the numpy/scipy wheels supports at most 64 threads: cap both pools before numpy is loaded (as every v8 script).
+import os as _os
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    _n = _os.environ.get(_v, "").strip()
+    _os.environ[_v] = str(max(1, min(int(_n) if _n.isdigit() else (_os.cpu_count() or 1), 64)))
 import json # For reading the index files and writing output.json
 import os # Needed for paths / temporary output file
 import re # For Java-like integer parsing
 import sys # Needed for ErrorJSON
 import time # For waiting on locked files
+from collections import deque # Results of the copy threads, taken in block order
+from concurrent.futures import ThreadPoolExecutor # Expression matrices are copied in threads
 from pathlib import Path # For output paths
 from typing import Any, Callable, Final, Optional
 
 import h5py # Needed for reading/writing the Loom files
 import numpy as np # For diverse array calculations
+
+from loom_chunks import H5_LOCK, chunk_decoder, deflate_chunks, write_chunks # Threaded inflate / deflate of whole chunks
 
 ## Constants
 MODES: Final[tuple] = ("FilterCols", "FilterRows")
@@ -61,6 +70,12 @@ STRING_ITEM_BYTES: Final[int] = 64 # Estimated size of a variable-length string 
 OUTPUT_CHUNK_CACHE: Final[int] = 512 * 1024**2 # Output chunk cache: keeps partially written chunks between blocks
 OPEN_MAX_WAIT: Final[int] = 14400 # Seconds to wait for a locked input file (a 1M-cell job can hold the write lock for an hour)
 IS_INTEGER_TOL: Final[float] = 1e-5 # tools.Utils.isInteger tolerance
+# Expression matrices (chunked, gzip) are copied block by block in COPY_THREADS threads: each inflates the input chunks
+# of its block and deflates the output chunks (loom_chunks; h5py's gzip filter runs on one core). A block is whole output
+# chunks, about COPY_BLOCK_BYTES, COPY_BLOCK_COLS columns wide (at least 4 input chunks).
+COPY_THREADS: Final[int] = max(1, min(16, int(os.environ["OMP_NUM_THREADS"]), len(os.sched_getaffinity(0))))
+COPY_BLOCK_BYTES: Final[int] = 32 * 1024**2
+COPY_BLOCK_COLS: Final[int] = 1024
 
 # Result tables of other runs in /attrs: de.v8.py / DESeq2 / enrichment --write-metadata paths
 # /attrs/_<step tag>_<run num>_<method> (e.g. /attrs/_de_3_wilcoxon) and /attrs/de_<run id>_<k>.
@@ -381,6 +396,55 @@ def _block_lengths(src: h5py.Dataset) -> tuple[int, int]:
     t0 = max(c0, (TILE_BYTES // max(1, t1 * item)) // c0 * c0)
     return max(1, min(t0, n0)), max(1, min(t1, n1))
 
+def copy_filtered_parallel(src: h5py.Dataset, dst: h5py.Dataset, keep0: Optional[np.ndarray], keep1: Optional[np.ndarray],
+                           stats: Optional["MatrixStats"] = None) -> bool:
+    """dst = src[keep0, keep1] for a 2D chunked matrix stored with deflate only, in COPY_THREADS threads. Each thread
+    takes one output block (whole output chunks), inflates the input chunks holding its kept rows and columns, selects
+    them and deflates the output chunks; the main thread writes the chunks and adds the block statistics in block order,
+    so the result does not depend on the number of threads. False when the layout does not allow it (h5py path)."""
+    if src.ndim != 2 or dst.ndim != 2 or dst.chunks is None or dst.dtype != src.dtype:
+        return False
+    decode = chunk_decoder(src)
+    if decode is None:
+        return False
+    with H5_LOCK:
+        dcpl = dst.id.get_create_plist()
+        filters = [dcpl.get_filter(i) for i in range(dcpl.get_nfilters())]
+    if [f[0] for f in filters] != [h5py.h5z.FILTER_DEFLATE]:
+        return False
+    level = int(filters[0][2][0]) if filters[0][2] else 6
+    k0 = np.arange(src.shape[0]) if keep0 is None else keep0
+    k1 = np.arange(src.shape[1]) if keep1 is None else keep1
+    cr, cc = dst.chunks
+    ir, ic = decode.chunks
+    bc = cc * max(1, max(COPY_BLOCK_COLS, 4 * ic) // cc) # several input chunks wide: few inflated twice at block edges
+    br = cr * max(1, COPY_BLOCK_BYTES // (bc * src.dtype.itemsize) // cr)
+    blocks = [(o0, p0) for o0 in range(0, k0.shape[0], br) for p0 in range(0, k1.shape[0], bc)]
+
+    def task(block: tuple[int, int]):
+        o0, p0 = block
+        rows, cols = k0[o0:o0 + br], k1[p0:p0 + bc]
+        rch, cch = np.unique(rows // ir), np.unique(cols // ic) # input chunk rows / columns holding kept values
+        region = np.empty((rch.shape[0] * ir, cch.shape[0] * ic), dtype=src.dtype)
+        for i, g in enumerate(rch):
+            for j, c in enumerate(cch):
+                region[i * ir:(i + 1) * ir, j * ic:(j + 1) * ic] = decode((int(g) * ir, int(c) * ic))
+        sub = region[np.ix_(np.searchsorted(rch, rows // ir) * ir + rows % ir, np.searchsorted(cch, cols // ic) * ic + cols % ic)]
+        return o0, p0, deflate_chunks(sub, o0, p0, (cr, cc), src.dtype, level), (stats.partial(sub) if stats else None)
+
+    todo = iter(blocks)
+    with ThreadPoolExecutor(COPY_THREADS) as ex:
+        pending = deque(ex.submit(task, b) for _, b in zip(range(2 * COPY_THREADS), todo))
+        while pending:
+            o0, p0, chunks, part = pending.popleft().result()
+            write_chunks(dst, chunks)
+            if part is not None:
+                stats.add(part, o0, p0)
+            nxt = next(todo, None)
+            if nxt is not None:
+                pending.append(ex.submit(task, nxt))
+    return True
+
 def copy_filtered(src: h5py.Dataset, dst: h5py.Dataset, keep0: Optional[np.ndarray], keep1: Optional[np.ndarray],
                   on_block: Optional[Callable[[np.ndarray, int, int], None]] = None) -> None:
     """dst = src[keep0, keep1, ...] block by block. keep0/keep1: sorted kept indexes on axes 0/1 (None = all).
@@ -434,20 +498,31 @@ class MatrixStats:
         self.detected = np.zeros(n_cells, dtype=np.int64) # /col_attrs/_Detected_Genes (FilterRows)
 
     def __call__(self, sub: np.ndarray, row: int, col: int) -> None:
+        self.add(self.partial(sub), row, col)
+
+    def partial(self, sub: np.ndarray) -> tuple:
+        """Statistics of one block (no shared state: run in the copy threads)."""
         nonzero = np.count_nonzero(sub, axis=0) # value != 0 (NaN counts as detected, as in the Java)
-        self.nber_zeros += int(sub.size - nonzero.sum())
+        whole = True
         if self.is_count_table:
             v = sub.astype(np.float32, copy=False) # Utils.isInteger(float): |f - round(f)| <= 1e-5 (NaN passes, Inf does not)
             with np.errstate(invalid="ignore"):
                 frac = np.abs(v - np.rint(v)).astype(np.float64) > IS_INTEGER_TOL
-            if frac.any() or np.isinf(v).any():
-                self.is_count_table = False
+            whole = not (frac.any() or np.isinf(v).any())
         v64 = sub.astype(np.float64, copy=False) # the Java sums the float values in doubles
-        if self.gene_stats:
-            self.gene_sum[row:row + sub.shape[0]] += v64.sum(axis=1)
-        if self.cell_stats:
-            self.depth[col:col + sub.shape[1]] += v64.sum(axis=0)
-            self.detected[col:col + sub.shape[1]] += nonzero
+        return (int(sub.size - nonzero.sum()), whole, v64.sum(axis=1) if self.gene_stats else None,
+                v64.sum(axis=0) if self.cell_stats else None, nonzero if self.cell_stats else None)
+
+    def add(self, part: tuple, row: int, col: int) -> None:
+        """Adds the statistics of the block at (row, col), in block order."""
+        zeros, whole, row_sums, col_sums, nonzero = part
+        self.nber_zeros += zeros
+        self.is_count_table = self.is_count_table and whole
+        if row_sums is not None:
+            self.gene_sum[row:row + row_sums.shape[0]] += row_sums
+        if col_sums is not None:
+            self.depth[col:col + col_sums.shape[0]] += col_sums
+            self.detected[col:col + col_sums.shape[0]] += nonzero
 
 ## Metadata (output.json "metadata" entries)
 def meta_dims(on: str, shape: Optional[tuple], n_axis: int) -> tuple[int, int]:
@@ -632,7 +707,9 @@ class LoomFilter:
         if tuple(ds.shape) != (self.n_genes, self.n_cells):
             ErrorJSON(f"{path} has shape {tuple(ds.shape)}, but /matrix is {self.n_genes} x {self.n_cells}")
         out = create_like(dst, path, ds, (self.keep_rows.shape[0], self.keep_cols.shape[0]), expression_matrix=True)
-        copy_filtered(ds, out, self.keep_rows if self.filter_rows else None, self.keep_cols if self.filter_cols else None, stats)
+        keep0, keep1 = (self.keep_rows if self.filter_rows else None), (self.keep_cols if self.filter_cols else None)
+        if 0 in out.shape or not copy_filtered_parallel(ds, out, keep0, keep1, stats):
+            copy_filtered(ds, out, keep0, keep1, stats)
 
     def write_vector(self, dst: h5py.File, path: str, values: np.ndarray, on: str) -> None:
         if path in dst:
