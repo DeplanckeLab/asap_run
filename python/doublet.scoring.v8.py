@@ -161,7 +161,7 @@ def _score_matrix(scr, counts_matrix, args, no_threshold_ok: bool = False) -> di
         calls = np.zeros(n_cells, dtype=np.int32)
         top_idx = np.argsort(doublet_scores)[::-1][:nExp]
         calls[top_idx] = 1
-        threshold_used = None
+        threshold_used = float(doublet_scores[top_idx[-1]]) if nExp > 0 else None   # lowest score among the called cells
     elif no_threshold:
         calls = np.zeros(n_cells, dtype=np.int32)
         threshold_used = None

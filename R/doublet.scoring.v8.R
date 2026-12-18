@@ -356,8 +356,10 @@ score_counts <- function(counts, cluster_labels) {
   call_col  <- grep("^DF.classifications_", colnames(seurat_obj@meta.data), value = TRUE)[1]
   if (is.na(score_col) || is.na(call_col)) fail("DoubletFinder output columns not found in metadata.")
 
-  list(scores = seurat_obj@meta.data[[score_col]],
-       calls = as.integer(seurat_obj@meta.data[[call_col]] == "Doublet"),
+  scores <- seurat_obj@meta.data[[score_col]]
+  calls  <- as.integer(seurat_obj@meta.data[[call_col]] == "Doublet")
+  # DoubletFinder calls the nExp cells with the highest pANN: the threshold is the lowest pANN among them
+  list(scores = scores, calls = calls, threshold = if (any(calls == 1L)) min(scores[calls == 1L]) else NA_real_,
        n_cells = n_cells, n_dims = n_dims, n_features = as.integer(min(args$n_features, n_genes)),
        expected_dr = expected_dr, nExp = as.integer(nExp_poi_adj), pK = pK_used, pK_auto = pK_auto, bcmvn = bcmvn,
        messages = msgs$w, info = msgs$info)
@@ -525,6 +527,7 @@ if (is.null(sample_names)) {
   result$doublet_score$pK_auto     <- pK_auto
   result$doublet_score$doublet_rate <- res$expected_dr
   result$doublet_score$nExp        <- res$nExp
+  if (!is.na(res$threshold)) result$doublet_score$threshold_used <- res$threshold
 } else {
   # Doublets form within one capture (10x channel): each sample is scored on its own (own doublet rate, PCA, pK sweep,
   # homotypic adjustment), the largest first, in forked workers; a worker reads only its sample's cells, so peak RAM
@@ -579,7 +582,8 @@ if (is.null(sample_names)) {
     n_d <- sum(r$calls)
     samples_out[[k]] <- list(sample = sample_names[k], n_cells = r$n_cells, n_dims = r$n_dims,
                              expected_doublet_rate = r$expected_dr, nExp = r$nExp, pK = r$pK,
-                             n_doublets_called = as.integer(n_d), doublet_rate = round(n_d / r$n_cells, 6))
+                             n_doublets_called = as.integer(n_d), doublet_rate = round(n_d / r$n_cells, 6),
+                             threshold_used = if (is.na(r$threshold)) NULL else r$threshold)
     if (!is.null(r$bcmvn)) bcmvn <- rbind(bcmvn, data.frame(sample = sample_names[k], pK = as.numeric(as.character(r$bcmvn$pK)),
                                                              BCmetric = r$bcmvn$BCmetric,
                                                              selected = as.numeric(as.character(r$bcmvn$pK)) == r$pK))
