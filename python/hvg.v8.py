@@ -129,7 +129,8 @@ def _stream_gene_sums(ds, cells_first, n_genes, n_cells, codes, n_batches, *, lo
     and clipping at clip[batch, gene]. Optionally: which genes have a value > 0 per batch (scanpy filter_genes
     min_cells=1), a non-zero value (any batch), and whether every value is a non-negative integer."""
     acc = {"s1": np.zeros((n_batches, n_genes)), "s2": np.zeros((n_batches, n_genes)),
-           "pos": np.zeros((n_batches, n_genes), dtype=bool), "nz": np.zeros(n_genes, dtype=bool), "is_count": True}
+           "pos": np.zeros((n_batches, n_genes), dtype=bool), "nz": np.zeros(n_genes, dtype=bool), "is_count": True,
+           "neg": False}
 
     def fn(c0, c1, blk):
         cols = [slice(None)] if codes is None else [np.flatnonzero(codes[c0:c1] == b) for b in range(n_batches)]
@@ -138,9 +139,11 @@ def _stream_gene_sums(ds, cells_first, n_genes, n_cells, codes, n_batches, *, lo
         pos = np.zeros((n_batches, n_genes), dtype=bool) if want_pos else None
         nz = np.zeros(n_genes, dtype=bool) if want_nz else None
         is_count = True
+        neg = False
         for g0 in range(0, n_genes, GENE_SLICE):
             g1 = min(g0 + GENE_SLICE, n_genes)
             x32 = blk[g0:g1]
+            neg = neg or bool((x32 < 0).any())
             if want_nz:
                 nz[g0:g1] = (x32 != 0).any(axis=1)
             if want_int and is_count:
@@ -158,7 +161,7 @@ def _stream_gene_sums(ds, cells_first, n_genes, n_cells, codes, n_batches, *, lo
                     xb = np.minimum(xb, clip[b, g0:g1, None])
                 s1[b, g0:g1] = xb.sum(axis=1)
                 s2[b, g0:g1] = np.square(xb).sum(axis=1)
-        return s1, s2, pos, nz, is_count
+        return s1, s2, pos, nz, is_count, neg
 
     def combine(r):
         acc["s1"] += r[0]
@@ -166,6 +169,7 @@ def _stream_gene_sums(ds, cells_first, n_genes, n_cells, codes, n_batches, *, lo
         if want_pos: acc["pos"] |= r[2]
         if want_nz:  acc["nz"] |= r[3]
         acc["is_count"] &= r[4]
+        acc["neg"] |= r[5]
 
     _for_cell_blocks(ds, cells_first, n_cells, fn, combine)
     return acc
@@ -416,6 +420,14 @@ def hvg(args):
                                 want_pos=batch_values is not None and args.method != "seurat_v3",
                                 want_nz=batch_values is None and args.method == "cell_ranger",
                                 want_int=args.method == "seurat_v3")
+
+        # Every flavor assumes counts or log-normalized values (seurat takes expm1, seurat_v3 models counts): on SCTransform
+        # residuals or a scaled matrix the selected genes would mean nothing.
+        if acc["neg"]:
+            ErrorJSON(f"{args.input_meta} has negative values: it looks like SCTransform residuals or a scaled matrix. "
+                      "HVG methods need counts or log-normalized values: choose the raw counts or a log-normalized output "
+                      "as input. After SCTransform, skip this step: SCTransform has already chosen its variable genes, and "
+                      "PCA on its layer uses only them.")
 
         # flavor='cell_ranger' groups genes by percentiles of their mean. Genes detected in no cell all have the same mean (0), so
         # when more than ~10% of the genes are never detected (a full reference gene list, a subset of cells), bin edges repeat

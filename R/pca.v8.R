@@ -97,6 +97,8 @@ GRAM_PANELS      <- 8L       # X'X is computed in 8 gene panels per worker (boun
 FILL_BLOCKS      <- 4L       # blocks per reader task when the sparse matrix is filled (bounds the parent's buffers)
 EIGEN_FULL_MAX   <- 1000L    # up to this many features, eigen() (LAPACK); above, RSpectra::eigs_sym for the top n_pcs
 EIGS_PARALLEL_MIN <- 8192L   # above this many features, eigs_sym's matrix-vector products run in parallel workers
+DENSE_FRACTION   <- 0.5      # from this fraction of values away from their gene's minimum, X'X is summed from dense blocks
+GRAM_MEM_BYTES   <- 16 * 1024^3  # dense X'X: memory for the workers' partial sums (about 3 copies of X'X per worker)
                              # (below, a ~45 ms round trip to 16 workers costs more than RSpectra's own product)
 
 CELL_ID_PATH <- "col_attrs/CellID"
@@ -271,17 +273,22 @@ read_block <- function(ds, r0, r1, cols) {
   if (length(cols) == g1) d else d[, cols, drop = FALSE]
 }
 
-# fn(ds, r0, r1) on each block of the given groups, in forked workers; results in block order.
-map_groups <- function(groups, fn) {
+# fn(ds, r0, r1) on each block of the given groups, in forked workers; results in block order. With sum = TRUE, one result
+# per group: the sum of its blocks' results.
+map_groups <- function(groups, fn, sum = FALSE, n_par = n_workers) {
   task <- function(starts) tryCatch({
     h5 <- open_loom_with_retry(input_path, mode = "r", fail = stop)$h5   # another process may hold a write lock
     on.exit(h5$close_all())
     ds <- h5[[src_path]]
     # gc() after each block: a worker inherits the parent's heap size as its collection threshold, so with the sparse
     # matrix being filled in the parent it would otherwise keep several GB of read buffers before collecting them
-    lapply(starts, function(r0) { r <- fn(ds, r0, min(r0 + READ_BLOCK_CELLS - 1L, n_cells)); invisible(gc()); r })
+    one <- function(r0) { r <- fn(ds, r0, min(r0 + READ_BLOCK_CELLS - 1L, n_cells)); invisible(gc()); r }
+    if (!sum) return(lapply(starts, one))
+    acc <- NULL
+    for (r0 in starts) { r <- one(r0); acc <- if (is.null(acc)) r else acc + r; rm(r) }
+    list(acc)
   }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error"))
-  res <- parallel::mclapply(groups, task, mc.cores = n_workers, mc.preschedule = TRUE)
+  res <- parallel::mclapply(groups, task, mc.cores = n_par, mc.preschedule = TRUE)
   for (r in res) {
     if (is.null(r) || inherits(r, "try-error"))
       ErrorJSON(paste0("Reading ", args$input_meta, " failed: a reader process stopped (out of memory?)."))
@@ -345,57 +352,78 @@ if (n_cells < LARGE_DATA_CELLS) {
   nnz_g <- n_cells - st$cnt[kept_in]
   if (anyNA(gmin) || anyNA(nnz_g)) ErrorJSON(paste0(args$input_meta, " contains NaN values: PCA needs finite values."))
   nnz <- sum(as.numeric(nnz_g))
-  if (nnz >= 2^31) ErrorJSON(paste0(args$input_meta, " has too many values that differ from their gene's minimum (", nnz, ") for a sparse matrix: select fewer genes with --features."))
   total_variance <- sum(st$M2[kept_in] / (n_cells - 1))
-  # S as features x cells (one column per cell), filled in cell order as the blocks are read
-  sp_x <- numeric(nnz)
-  sp_i <- integer(nnz)
-  sp_p <- integer(n_cells + 1L)
-  pos  <- 0
-  fill_groups <- split(block_starts, ceiling(seq_along(block_starts) / FILL_BLOCKS))
-  for (g in split(fill_groups, ceiling(seq_along(fill_groups) / n_workers))) {
-    blocks <- map_groups(g, function(ds, r0, r1) {
-      d <- t(read_block(ds, r0, r1, kept)) - gmin   # features x cells
-      list(r0 = r0, sp = as(d, "CsparseMatrix"))
-    })
-    for (b in blocks) {
-      k <- length(b$sp@x)
-      if (pos + k > nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
-      if (k > 0) {
-        sp_x[pos + seq_len(k)] <- b$sp@x
-        sp_i[pos + seq_len(k)] <- b$sp@i
+  # A dense layer (SCTransform residuals: nearly every value differs from its gene's minimum) would take 12 bytes per
+  # value as S, more than R's 2^31 values for most of them at 1 million cells: X'X is then summed over blocks of cells,
+  # and X V is computed by reading the blocks again.
+  dense_input <- nnz >= 2^31 || nnz > DENSE_FRACTION * as.numeric(n_kept) * n_cells
+  if (dense_input) {
+    gram_par <- max(1L, min(n_workers, floor(GRAM_MEM_BYTES / (3 * 8 * as.numeric(n_kept)^2))))
+    XtX <- matrix(0, n_kept, n_kept)
+    for (g in split(block_groups, ceiling(seq_along(block_groups) / gram_par))) {
+      for (b in map_groups(g, function(ds, r0, r1) crossprod(read_block(ds, r0, r1, kept)), sum = TRUE, n_par = gram_par)) XtX <- XtX + b
+      invisible(gc())
+    }
+    message("X'X from dense blocks: ", n_kept, " features, ", gram_par, " workers")
+    if (n_kept > EIGS_PARALLEL_MIN) {
+      panels <- unname(split(seq_len(n_kept), ceiling(seq_len(n_kept) / ceiling(n_kept / (GRAM_PANELS * n_workers)))))
+      G <- lapply(panels, function(j) XtX[, j, drop = FALSE])
+    } else {
+      panels <- list(seq_len(n_kept))
+      G <- list(XtX)
+    }
+    rm(XtX)
+  } else {
+    # S as features x cells (one column per cell), filled in cell order as the blocks are read
+    sp_x <- numeric(nnz)
+    sp_i <- integer(nnz)
+    sp_p <- integer(n_cells + 1L)
+    pos  <- 0
+    fill_groups <- split(block_starts, ceiling(seq_along(block_starts) / FILL_BLOCKS))
+    for (g in split(fill_groups, ceiling(seq_along(fill_groups) / n_workers))) {
+      blocks <- map_groups(g, function(ds, r0, r1) {
+        d <- t(read_block(ds, r0, r1, kept)) - gmin   # features x cells
+        list(r0 = r0, sp = as(d, "CsparseMatrix"))
+      })
+      for (b in blocks) {
+        k <- length(b$sp@x)
+        if (pos + k > nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
+        if (k > 0) {
+          sp_x[pos + seq_len(k)] <- b$sp@x
+          sp_i[pos + seq_len(k)] <- b$sp@i
+        }
+        sp_p[b$r0 + seq_len(ncol(b$sp))] <- as.integer(pos + b$sp@p[-1L])
+        pos <- pos + k
       }
-      sp_p[b$r0 + seq_len(ncol(b$sp))] <- as.integer(pos + b$sp@p[-1L])
-      pos <- pos + k
+      rm(blocks)
+      invisible(gc())   # the parent's collection threshold is large too: free each wave's buffers now
     }
-    rm(blocks)
-    invisible(gc())   # the parent's collection threshold is large too: free each wave's buffers now
-  }
-  if (pos != nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
-  S <- new("dgCMatrix", i = sp_i, p = sp_p, x = sp_x, Dim = c(n_kept, n_cells))
-  rm(sp_i, sp_x, sp_p)
-  s_sum <- Matrix::rowSums(S)
+    if (pos != nnz) ErrorJSON(paste0("Reading ", args$input_meta, " failed: the matrix changed between reads."))
+    S <- new("dgCMatrix", i = sp_i, p = sp_p, x = sp_x, Dim = c(n_kept, n_cells))
+    rm(sp_i, sp_x, sp_p)
+    s_sum <- Matrix::rowSums(S)
 
-  # X'X by gene panels in forked workers (S is shared copy-on-write); panels hold similar numbers of non-zeros.
-  # G[[k]] = X'X[, panels[[k]]] (panels are consecutive feature ranges)
-  n_panels <- min(n_kept, GRAM_PANELS * n_workers)
-  panel_id <- pmin(n_panels, 1L + floor((cumsum(as.numeric(nnz_g)) - nnz_g / 2) / (nnz / n_panels)))
-  panels   <- unname(split(seq_len(n_kept), panel_id))
-  G        <- vector("list", length(panels))
-  for (w in split(seq_along(panels), ceiling(seq_along(panels) / n_workers))) {
-    res <- parallel::mclapply(panels[w], function(j) tryCatch({
-      Gj <- as.matrix(Matrix::tcrossprod(S, S[j, , drop = FALSE]))
-      Gj + outer(s_sum, gmin[j]) + outer(gmin, s_sum[j]) + n_cells * outer(gmin, gmin[j])
-    }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
-    mc.cores = n_workers, mc.preschedule = TRUE)
-    for (k in seq_along(w)) {
-      r <- res[[k]]
-      if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
-      if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
-      G[[w[k]]] <- r
+    # X'X by gene panels in forked workers (S is shared copy-on-write); panels hold similar numbers of non-zeros.
+    # G[[k]] = X'X[, panels[[k]]] (panels are consecutive feature ranges)
+    n_panels <- min(n_kept, GRAM_PANELS * n_workers)
+    panel_id <- pmin(n_panels, 1L + floor((cumsum(as.numeric(nnz_g)) - nnz_g / 2) / (nnz / n_panels)))
+    panels   <- unname(split(seq_len(n_kept), panel_id))
+    G        <- vector("list", length(panels))
+    for (w in split(seq_along(panels), ceiling(seq_along(panels) / n_workers))) {
+      res <- parallel::mclapply(panels[w], function(j) tryCatch({
+        Gj <- as.matrix(Matrix::tcrossprod(S, S[j, , drop = FALSE]))
+        Gj + outer(s_sum, gmin[j]) + outer(gmin, s_sum[j]) + n_cells * outer(gmin, gmin[j])
+      }, error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
+      mc.cores = n_workers, mc.preschedule = TRUE)
+      for (k in seq_along(w)) {
+        r <- res[[k]]
+        if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
+        if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
+        G[[w[k]]] <- r
+      }
+      rm(res, r)
+      invisible(gc())
     }
-    rm(res, r)
-    invisible(gc())
   }
 
   # Top npcs eigenvectors of X'X: the right singular vectors of X (the feature loadings)
@@ -457,24 +485,34 @@ if (n_cells < LARGE_DATA_CELLS) {
   V   <- V * rep(sgn, each = n_kept)
   d   <- sqrt(pmax(lambda, 0))
 
-  # X V = S'V + 1 (m'V), by cell ranges in forked workers
-  ranges <- split(seq_len(n_cells), ceiling(seq_len(n_cells) / ceiling(n_cells / (GRAM_PANELS * n_workers))))
   XV <- matrix(0, n_cells, npcs)
-  for (w in split(ranges, ceiling(seq_along(ranges) / n_workers))) {
-    res <- parallel::mclapply(w, function(r) tryCatch(as.matrix(Matrix::crossprod(S[, r, drop = FALSE], V)),
-      error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
-      mc.cores = n_workers, mc.preschedule = TRUE)
-    for (k in seq_along(w)) {
-      r <- res[[k]]
-      if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
-      if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
-      XV[w[[k]], ] <- r
+  if (dense_input) {
+    # X V from the blocks read again
+    for (g in group_waves) {
+      for (b in map_groups(g, function(ds, r0, r1) list(r0 = r0, xv = read_block(ds, r0, r1, kept) %*% V))) {
+        XV[b$r0:(b$r0 + nrow(b$xv) - 1L), ] <- b$xv
+      }
+      invisible(gc())
     }
-    rm(res, r)
-    invisible(gc())
+  } else {
+    # X V = S'V + 1 (m'V), by cell ranges in forked workers
+    ranges <- split(seq_len(n_cells), ceiling(seq_len(n_cells) / ceiling(n_cells / (GRAM_PANELS * n_workers))))
+    for (w in split(ranges, ceiling(seq_along(ranges) / n_workers))) {
+      res <- parallel::mclapply(w, function(r) tryCatch(as.matrix(Matrix::crossprod(S[, r, drop = FALSE], V)),
+        error = function(e) structure(list(message = conditionMessage(e)), class = "block_error")),
+        mc.cores = n_workers, mc.preschedule = TRUE)
+      for (k in seq_along(w)) {
+        r <- res[[k]]
+        if (is.null(r) || inherits(r, "try-error")) ErrorJSON("PCA failed: a worker process stopped (out of memory?).")
+        if (inherits(r, "block_error")) ErrorJSON(paste0("PCA failed: ", r$message))
+        XV[w[[k]], ] <- r
+      }
+      rm(res, r)
+      invisible(gc())
+    }
+    rm(S)
+    XV <- XV + rep(drop(crossprod(gmin, V)), each = n_cells)
   }
-  rm(S)
-  XV <- XV + rep(drop(crossprod(gmin, V)), each = n_cells)
   # Same outputs as irlba's: u = X V / d, so u %*% diag(d) = X V
   pca.results <- list(d = d, u = XV / rep(ifelse(d > 0, d, Inf), each = n_cells), XV = XV)
   rm(XV)

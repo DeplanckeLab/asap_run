@@ -273,6 +273,7 @@ block_stats <- function(b, transform = NULL, mu = NULL, sd = NULL, vmax = NULL) 
   sp  <- b$sp
   nb  <- as.numeric(nrow(sp))   # double: a$n * b$n in merge_stats overflows integers beyond ~46,000 cells
   nnz <- diff(sp@p)
+  neg <- length(sp@x) > 0L && min(sp@x) < 0   # before the transform: negative input values (see stop_if_negative)
   if (!is.null(transform)) sp@x <- transform(sp@x)
   if (!is.null(mu)) {
     z <- pmin(vmax, (sp@x - rep.int(mu, nnz)) / rep.int(sd, nnz))
@@ -284,7 +285,7 @@ block_stats <- function(b, transform = NULL, mu = NULL, sd = NULL, vmax = NULL) 
   m <- s / nb
   d <- sp@x - rep.int(m, nnz)
   sp@x <- d * d
-  list(n = nb, S = s, mean = m, M2 = Matrix::colSums(sp) + (nb - nnz) * m^2, nnz = nnz, max = b$max)
+  list(n = nb, S = s, mean = m, M2 = Matrix::colSums(sp) + (nb - nnz) * m^2, nnz = nnz, max = b$max, neg = neg)
 }
 
 # Pairwise merge (Chan et al.) of block statistics.
@@ -295,7 +296,16 @@ merge_stats <- function(a, b) {
   delta <- b$mean - a$mean
   list(n = n, S = a$S + b$S, mean = a$mean + delta * (b$n / n),
        M2 = a$M2 + b$M2 + delta^2 * (a$n * b$n / n), nnz = a$nnz + b$nnz,
-       max = if (!is.null(a$max)) pmax(a$max, b$max) else NULL)
+       max = if (!is.null(a$max)) pmax(a$max, b$max) else NULL, neg = isTRUE(a$neg) || isTRUE(b$neg))
+}
+
+# vst fits log10(variance) on log10(mean), disp / mvp take expm1 of the values: on a matrix with negative values
+# (SCTransform residuals, a scaled matrix) log10 gives NaN for the negative means, loess drops those genes and its fit no
+# longer lines up with the genes ("NaNs produced", "number of items to replace is not a multiple of replacement length").
+stop_if_negative <- function(st) {
+  if (isTRUE(st$neg)) ErrorJSON(paste0(args$input_meta, " has negative values: it looks like SCTransform residuals or a scaled ",
+    "matrix. HVG methods need counts or log-normalized values: choose the raw counts or a LogNormalize output as input. ",
+    "After SCTransform, skip this step: SCTransform has already chosen its variable genes, and PCA on its layer uses only them."))
 }
 
 stream_stats <- function(want_max = FALSE, ...) {
@@ -321,6 +331,7 @@ stream_stats <- function(want_max = FALSE, ...) {
 # vst: VST.dgCMatrix with span = --loess_span and clip = --clip_max (FindVariableFeatures.StdAssay's span / clip).
 find_vst <- function() {
   st <- stream_stats(want_max = TRUE)
+  stop_if_negative(st)
   hvf.info <- data.frame(mean = st$S / n_cells, variance = st$M2 / (n_cells - 1))
   hvf.info$variance.expected <- 0
   not.const <- hvf.info$variance > 0
@@ -350,6 +361,7 @@ find_vst <- function() {
 # CalcDispersion with FastExpMean / FastLogVMR: mean and variance of expm1(data).
 calc_dispersion <- function(num.bin) {
   st <- stream_stats(transform = expm1)
+  stop_if_negative(st)
   rm <- st$S / n_cells
   feature.mean       <- log1p(rm)
   feature.dispersion <- log(x = (st$M2 / (n_cells - 1)) / rm)
