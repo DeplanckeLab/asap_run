@@ -135,15 +135,18 @@ def _read_selected(ds: h5py.Dataset, rows, cols, n_threads: int) -> np.ndarray:
     return out
 
 
-def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600):
+def _open_loom_with_retry(path: str, mode: str, max_wait: int = 14400):
     import time as _time
     elapsed = 0
     while True:
         try:
             return h5py.File(path, mode), elapsed
         except OSError as e:
+            text = str(e).lower()
+            if not ("errno = 11" in text or "temporarily unavailable" in text):  # not a lock: the file cannot be read
+                ErrorJSON(f"Could not open {path!r} in mode {mode!r}: {e}")
             if elapsed >= max_wait:
-                ErrorJSON(f"Could not open {path!r} in mode {mode!r} after {max_wait}s: {e}")
+                ErrorJSON(f"Could not open {path!r} in mode {mode!r} after {max_wait}s (locked by another job): {e}")
             _time.sleep(1)
             elapsed += 1
 

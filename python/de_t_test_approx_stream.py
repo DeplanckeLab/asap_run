@@ -204,8 +204,8 @@ def _perf_log(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)  # stdout carries the output JSON when -o is not set
 
 
-def open_h5_with_retry(path, mode: str = "r", max_wait: int = 600) -> h5py.File:
-    """Open an HDF5 file, retrying every second while it is locked by another job (same 600 s limit as the other v8 scripts)."""
+def open_h5_with_retry(path, mode: str = "r", max_wait: int = 14400) -> h5py.File:
+    """Open an HDF5 file, retrying every second while it is locked by another job (same 4 h limit as the other v8 scripts)."""
     elapsed = 0
     while True:
         try:

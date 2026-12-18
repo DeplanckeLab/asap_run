@@ -253,7 +253,7 @@ warn_env$w <- character(0)
 
 ## ── LOOM file lock retry helper ─────────────────────────────────────────────
 
-open_loom_with_retry <- function(path, mode, max_wait = 600L) {
+open_loom_with_retry <- function(path, mode, max_wait = 14400L) {
   # Try to open the LOOM file in the requested mode.
   # If the file is locked by another process, retry every second for up to max_wait seconds.
   # Returns a list: h5 = H5File object, wait_time = seconds waited.

@@ -59,7 +59,7 @@ DEFAULT_GZIP_LEVEL: Final[int] = 2 # ASAP.jar deflate level for expression matri
 TILE_BYTES: Final[int] = 64 * 1024**2 # Target size of one block read from the input (bounded RAM)
 STRING_ITEM_BYTES: Final[int] = 64 # Estimated size of a variable-length string element (block sizing only)
 OUTPUT_CHUNK_CACHE: Final[int] = 512 * 1024**2 # Output chunk cache: keeps partially written chunks between blocks
-OPEN_MAX_WAIT: Final[int] = 3600 # Seconds to wait for a locked input file (ASAP.jar: 3600 x 1 s)
+OPEN_MAX_WAIT: Final[int] = 14400 # Seconds to wait for a locked input file (a 1M-cell job can hold the write lock for an hour)
 IS_INTEGER_TOL: Final[float] = 1e-5 # tools.Utils.isInteger tolerance
 
 # Result tables of other runs in /attrs: de.v8.py / DESeq2 / enrichment --write-metadata paths
@@ -295,7 +295,7 @@ def open_input_loom(path: str) -> h5py.File:
                 ErrorJSON(f"Cannot open the Loom file {path}: {e}")
             if waited >= OPEN_MAX_WAIT:
                 ErrorJSON("The file cannot be unlocked")
-            print("The file is locked.")
+            if waited % 60 == 0: print("The file is locked.")
             time.sleep(1)
             waited += 1
     # LoomFile.checkLoomFormat (same message concatenation)

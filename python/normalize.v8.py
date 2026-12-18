@@ -56,7 +56,7 @@ def _read_string_dataset(f: h5py.File, path: str) -> list[str]:
         return [raw.decode("utf-8", errors="replace")]
     return [v.decode("utf-8", errors="replace") if isinstance(v, (bytes, np.bytes_)) else str(v) for v in raw.ravel()]
 
-def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
+def _open_loom_with_retry(path: str, mode: str, max_wait: int = 14400) -> tuple:
     """Try to open a LOOM/HDF5 file, retrying every second if locked.
     Returns (h5py.File, wait_time_seconds)."""
     import time as _time
@@ -65,8 +65,11 @@ def _open_loom_with_retry(path: str, mode: str, max_wait: int = 600) -> tuple:
         try:
             return h5py.File(path, mode), elapsed
         except OSError as e:
+            text = str(e).lower()
+            if not ("errno = 11" in text or "temporarily unavailable" in text):  # not a lock: the file cannot be read
+                ErrorJSON(f"Could not open {path!r} in mode {mode!r}: {e}")
             if elapsed >= max_wait:
-                ErrorJSON(f"Could not open {path!r} in mode {mode!r} after {max_wait}s: {e}")
+                ErrorJSON(f"Could not open {path!r} in mode {mode!r} after {max_wait}s (locked by another job): {e}")
             _time.sleep(1)
             elapsed += 1
 

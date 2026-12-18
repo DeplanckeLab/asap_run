@@ -78,7 +78,7 @@ ErrorJSON <- function(message, output_path = NULL) {
 
 # Open the loom, waiting while another process holds its HDF5 file lock: several runs of a project can use the same loom
 # at the same time (e.g. normalization and gene filtering). Any other error is raised at once.
-h5_open_wait <- function(path, mode, max_wait = 600) {
+h5_open_wait <- function(path, mode, max_wait = 14400) {
   start <- Sys.time()
   repeat {
     h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)

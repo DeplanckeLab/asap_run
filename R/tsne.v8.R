@@ -183,7 +183,7 @@ run_fft_tsne <- function(emb, n_components, perplexity, seed, tmp_dir) {
 warn_env <- new.env(parent = emptyenv())
 warn_env$w <- character(0)
 
-open_loom_with_retry <- function(path, mode, max_wait = 600L) {
+open_loom_with_retry <- function(path, mode, max_wait = 14400L) {
   elapsed <- 0L
   repeat {
     h5 <- tryCatch(H5File$new(path, mode = mode), error = function(e) e)

@@ -78,7 +78,7 @@ class LoomHandler:
       - context-manager support (with LoomHandler(...) as loom:)
     """
 
-    MAX_RETRIES: int   = 50  # Maximum number of open attempts when file is locked
+    MAX_RETRIES: int   = 7200  # Open attempts when the file is locked (4 h: a 1M-cell job can hold the write lock for an hour)
     RETRY_DELAY: float = 2.0  # Seconds to wait between retry attempts
 
     def __init__(self, loom_path: str, mode: str = "r"):
@@ -110,7 +110,8 @@ class LoomHandler:
                 # File is locked — wait and retry
                 if attempt == self.MAX_RETRIES:
                     ErrorJSON(f"Loom file is still locked after {self.MAX_RETRIES} attempts: {self._path}")
-                warnings.warn(f"Loom file locked (attempt {attempt}/{self.MAX_RETRIES}), retrying in {self.RETRY_DELAY:.0f}s ...")
+                if attempt == 1 or attempt % 30 == 0:
+                    warnings.warn(f"Loom file locked (attempt {attempt}/{self.MAX_RETRIES}), retrying every {self.RETRY_DELAY:.0f}s ...")
                 time.sleep(self.RETRY_DELAY)
             except OSError as exc:
                 ErrorJSON(f"Cannot open loom file {self._path!r}: {exc}")
