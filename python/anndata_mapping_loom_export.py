@@ -148,6 +148,29 @@ def unique_var_index(values: list[str]) -> tuple[list[str], int]:
     return list(unique), int((unique != index).sum())
 
 
+# Columns the scFAIR / CELLxGENE schema types as bool (schema.md: numpy bool). A Loom stores them as "True" / "False"
+# strings, which the export would otherwise write as categorical strings.
+SCHEMA_BOOL_COLUMNS = {"obs": ("is_primary_data",), "var": ("feature_is_filtered",)}
+_TRUE_STRINGS = {"true", "1", "t", "yes"}
+_FALSE_STRINGS = {"false", "0", "f", "no"}
+
+
+def schema_bools_to_numpy(frame, columns) -> list[str]:
+    """Write the schema's bool columns of frame (obs or var) as numpy bool. A column is converted only when every
+    value reads as true or false; otherwise it is left as it is, and the scFAIR check reports its values.
+    Returns the converted column names."""
+    converted = []
+    for column in columns:
+        if column not in frame.columns or frame[column].dtype == bool:
+            continue
+        text = frame[column].astype(str).str.strip().str.lower()
+        if not text.isin(_TRUE_STRINGS | _FALSE_STRINGS).all():
+            continue
+        frame[column] = text.isin(_TRUE_STRINGS).to_numpy(dtype=bool)
+        converted.append(column)
+    return converted
+
+
 def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int, n_cells: int,
                             warnings: list[str] | None = None):
     """Build obs/var/obsm/varm from mapping (+ 1D attrs under obs_path/var_path).
@@ -252,6 +275,10 @@ def build_obs_var_obsm_varm(hf: h5py.File, mapping: dict[str, Any], n_genes: int
             continue
         target = obs if key in obs.columns else var
         target[key] = pd.Categorical(target[key].astype(str), categories=[str(c) for c in cats], ordered=ordered)
+
+    # After the categoricals: a bool column the mapping lists as categorical is still written as bool.
+    schema_bools_to_numpy(obs, SCHEMA_BOOL_COLUMNS["obs"])
+    schema_bools_to_numpy(var, SCHEMA_BOOL_COLUMNS["var"])
 
     obsm: dict[str, np.ndarray] = {}
     for key, path in obsm_map.items():
@@ -465,16 +492,21 @@ def use_legacy_string_encoding_adata(adata) -> None:
         use_legacy_string_encoding(adata.raw.var)
 
 
+# schema.md raw.var: feature_is_filtered MUST NOT be in raw.var; the other feature_* columns of var are required there.
+RAW_VAR_EXCLUDED_COLUMNS = ("feature_is_filtered",)
+
+
+def raw_var_frame(var_df):
+    """raw.var for a raw.X holding the same genes as X: the var index and var's feature_* columns (feature_biotype,
+    feature_length, feature_name, feature_reference, feature_type, feature_chromosome, ...), with the same values,
+    but feature_is_filtered, which the schema forbids there. Other var columns stay on var only."""
+    columns = [c for c in var_df.columns if str(c).startswith("feature_") and c not in RAW_VAR_EXCLUDED_COLUMNS]
+    return var_df[columns].copy()
+
+
 def index_only_var_frame(var_df):
-    """Build a var DataFrame that keeps only the gene index (no column metadata).
-
-    scFAIR requires raw.var index to match var when raw is present; feature_* and
-    other gene metadata live on var only. Duplicating columns into raw.var is
-    redundant when X and raw share the same genes.
-    """
-    import pandas as pd
-
-    return pd.DataFrame(index=var_df.index.copy())
+    """Kept for older callers: raw.var is now raw_var_frame (the scFAIR check requires the feature_* columns)."""
+    return raw_var_frame(var_df)
 
 
 def apply_mapping_matrices_to_adata(adata, loom_file: str, mapping: dict[str, Any]) -> None:
@@ -519,8 +551,8 @@ def apply_mapping_matrices_to_adata(adata, loom_file: str, mapping: dict[str, An
                 raise ValueError(
                     f"raw_x_path {raw_x_path} shape {raw_X.shape} != X shape {adata.X.shape}"
                 )
-            # Index-only raw.var (same genes as var); avoid duplicating feature metadata.
-            adata.raw = ad.AnnData(X=raw_X, var=index_only_var_frame(adata.var))
+            # raw.var: the var index and its feature_* columns but feature_is_filtered (schema.md).
+            adata.raw = ad.AnnData(X=raw_X, var=raw_var_frame(adata.var))
 
         for layer_name, layer_path in layers_map.items():
             layer_path = str(layer_path)
@@ -584,6 +616,8 @@ def apply_mapping_embeddings_to_adata(adata, loom_file: str, mapping: dict[str, 
                     categories=[str(c) for c in cats],
                     ordered=ordered,
                 )
+    schema_bools_to_numpy(adata.obs, SCHEMA_BOOL_COLUMNS["obs"])
+    schema_bools_to_numpy(adata.var, SCHEMA_BOOL_COLUMNS["var"])
 
     print(
         f"Applied anndata_mapping embeddings: obsm={list(obsm.keys())} varm={list(varm.keys())}",

@@ -469,7 +469,7 @@ def _write_h5ad_streamed_from_scratch(
     from anndata_mapping_loom_export import (
         copy_loom_attr_groups_to_h5ad_uns,
         copy_loom_attrs_to_uns,
-        index_only_var_frame,
+        raw_var_frame,
         use_legacy_string_encoding_adata,
     )
     from scipy import sparse
@@ -515,11 +515,11 @@ def _write_h5ad_streamed_from_scratch(
                 raw_g = f.create_group("raw")
                 raw_g.attrs["encoding-type"] = "raw"
                 raw_g.attrs["encoding-version"] = "0.1.0"
-                # scFAIR: raw.var index matches var; do not duplicate feature metadata.
+                # scFAIR raw.var: the var index and var's feature_* columns but feature_is_filtered (schema.md).
                 write_elem(
                     raw_g,
                     "var",
-                    index_only_var_frame(shell.var),
+                    raw_var_frame(shell.var),
                     dataset_kwargs=dataset_kwargs,
                 )
             if layer_names:
