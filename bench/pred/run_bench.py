@@ -49,6 +49,8 @@ TIMEOUT_S = 6 * 3600
 SAMPLE_S = 2
 # asap_web closes the methods not flagged large_dataset_ok at or above 100,000 cells (Basic.large_dataset_min_cells)
 GATE_MAX = 99_999
+# Integration makes a new project and has no size gate in asap_web. integration.v8.R runs cca / rpca exactly up to
+# ANCHOR_EXACT_MAX_CELLS cells and on a sketch above (5,000 cells per batch, the others projected).
 MIN_FREE_GB = 500  # stop before the shared /data disk gets tight
 
 # Datasets of the fixture (make_fixture.py)
@@ -174,8 +176,7 @@ def specs():
         S.append(m("de", name, prog,
                    lambda c, name=name: f"-f {c['loom']} -o {c['dir']} --method {name} --input-dataset {NORM} "
                    f"--write-metadata /attrs/_de_b_{name} --group-dataset {CLUST} --group 1 --group-2 null "
-                   f"--is-count false --log-transform ln", shared=True,
-                   note=SIDE if name == "t_test_approx" else ""))
+                   f"--is-count false --log-transform ln", shared=True, note=SIDE))
     deseq2_args = (f"--method deseq2 --input-dataset {MATRIX} --write-metadata /attrs/_de_b_deseq2 "
                    f"--group-dataset {CLUST} --group 1 --group-2 null --is-count true")
     S.append(m("de", "deseq2", "python -u de.v8.py", lambda c: f"-f {c['dir']}/input.loom -o {c['dir']} {deseq2_args}",
@@ -187,9 +188,11 @@ def specs():
                shared=True, max_cells=5000, timeout_s=3600, variant="iterative_size_factors",
                note="no gene detected in every cell (the fixture as built): pydeseq2 0.5.4 then switches to iterative "
                "size factors, a Powell fit over all cells per iteration; 5,000 cells only"))
-    S.append(m("markers", "asap_markers", "python de_approx.v8.py",
-               lambda c: f"-f {c['loom']} -o {c['dir']} --method t_test_approx --input-dataset {NORM} --group-dataset {CLUST} "
-               f"--is-count false --log-transform ln --write-tsv", shared=True, note="12 clusters; " + SIDE))
+    # Find markers: de.v8.py Wilcoxon in FindAllMarkers mode from January 2027 (de_approx.v8.py t_test_approx before)
+    S.append(m("markers", "asap_markers", "python -u de.v8.py",
+               lambda c: f"-f {c['loom']} -o {c['dir']} --method wilcoxon --input-dataset {NORM} --group-dataset {CLUST} "
+               f"--is-count false --log-transform ln --write-tsv", shared=True,
+               note="12 clusters, Wilcoxon; " + SIDE))
     S.append(m("heatmap", "heatmap", "python3.12 heatmap.v8.py",
                lambda c: f"-f {c['loom']} -o {c['dir']} --input_meta {NORM} --config {c['dir']}/heatmap_config.json",
                note="50 genes, at most 5,000 cells drawn"))
@@ -198,11 +201,13 @@ def specs():
                f"-oAnnot /col_attrs/_module_score_b -o {c['dir']}/output.json -seed 42 -nBackgroundGenes 100 -nBins 24",
                shared=True, match={"program": "ASAP.jar", "mode": "ModuleScore"}, note="200 genes"))
     # --- integration (new Loom in the run folder), batches of the fixture
-    # cca / rpca: not flagged (closed from 100,000 cells by asap_web; integration.v8.R also refuses above 200,000)
-    for name, cap in [("harmony", None), ("uncorrected", None), ("cca", GATE_MAX), ("rpca", GATE_MAX)]:
+    # cca / rpca: exact up to 50,000 cells, sketch above (integration.v8.R ANCHOR_EXACT_MAX_CELLS); scvi: CPU training
+    for name in ["harmony", "uncorrected", "cca", "rpca", "scvi"]:
         S.append(m("integration", name, "Rscript --vanilla integration.v8.R",
                    lambda c, name=name: f"--input_looms {c['fixture']} --batch_paths {BATCH} --output_path {c['dir']}/integrated.loom "
-                   f"-o {c['dir']} --method {name}", max_cells=cap))
+                   f"-o {c['dir']} --method {name}",
+                   note={"cca": "exact up to the limit, sketch above", "rpca": "exact up to the limit, sketch above",
+                         "scvi": "scVI on CPU, 16 threads"}.get(name, "")))
     # --- export
     S.append(m("export_h5ad", "loom_to_h5ad", "python loom_to_h5ad.v8.py",
                lambda c: f"-i {c['loom']} -o {c['dir']}/project.h5ad -d {c['dir']}", shared=True,
@@ -239,9 +244,11 @@ def prepare_inputs(spec, ctx):
             x = f["matrix"][:10, :]
             f["matrix"][:10, :] = x + 1 + rng.poisson(5, size=x.shape)
         tmp.replace(d / "input.loom")
-    if "de_approx" in spec["program"]:
-        # The approximate t-test builds a gene-chunked sidecar next to the Loom once, then reuses it. Move a sidecar
-        # left by an earlier run into this run's folder, so that every point includes the build, as a first run does.
+    if spec["step"] in ("de", "markers") and spec["method"] != "deseq2":
+        # The DE methods (de.v8.py streamed tests, the approximate t-test, Find markers) build a gene-chunked sidecar
+        # next to the Loom once, then reuse it. Move a sidecar left by an earlier run into this run's folder, so that
+        # every point includes the build, as a first run does (1 million cells: Wilcoxon building it peaked at 8.2 GB,
+        # the t-test reusing it at 3.6 GB).
         loom = Path(ctx["loom"])
         for p in [loom.with_name(loom.stem + ".chunked_by_gene.loom"), *loom.parent.glob(loom.stem + "_*.de_cache.npz")]:
             if p.exists():
@@ -394,6 +401,16 @@ def working_copy(n):
     return loom
 
 
+class RunContext(dict):
+    """Arguments of one run. ctx["loom"], the shared working copy of the size, is made on first use: a method that
+    reads only the fixture (integration), or is refused at this size, never copies it."""
+
+    def __missing__(self, key):
+        if key != "loom":
+            raise KeyError(key)
+        return str(working_copy(self["n"]))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("sizes", nargs="+", type=int)
@@ -423,7 +440,6 @@ def main():
         while not fixture.exists():
             print(f"[{dt.datetime.now():%H:%M}] waiting for {fixture}", flush=True)
             time.sleep(60)
-        loom = working_copy(n)
         for spec in specs():
             key = f"{spec['step']}/{spec['method']}"
             if only and key not in only:
@@ -431,7 +447,7 @@ def main():
             d = WORK / str(n) / (f"{spec['step']}__{spec['method']}" + (f"__{spec['variant']}" if spec["variant"] else ""))
             if recorded(d, key) and not a.force:
                 continue
-            ctx = {"n": n, "fixture": str(fixture), "loom": str(loom), "dir": d}
+            ctx = RunContext(n=n, fixture=str(fixture), dir=d)
             if spec["max_cells"] and n > spec["max_cells"] and spec["variant"]:
                 continue
             if spec["max_cells"] and n > spec["max_cells"]:
@@ -450,12 +466,12 @@ def main():
                 rec = run_one(spec, ctx, a.image, a.mount_srv)
                 rec["image"] = a.image
                 (d / "bench.json").write_text(json.dumps(rec, indent=1))
-                if spec["shared"] and rec["status"] != "ok" and not loom_opens(loom):
-                    # a killed writer can leave the working copy unreadable: keep it aside, start a fresh copy
+                loom = Path(ctx["loom"]) if spec["shared"] else None
+                if loom and rec["status"] != "ok" and not loom_opens(loom):
+                    # a killed writer can leave the working copy unreadable: keep it aside; the next run makes a new copy
                     broken = loom.with_name(f"project.loom.broken_{spec['step']}_{spec['method']}")
                     os.replace(loom, broken)
-                    print(f"working copy unreadable after {key}: moved to {broken.name}, new copy", flush=True)
-                    loom = working_copy(n)
+                    print(f"working copy unreadable after {key}: moved to {broken.name}", flush=True)
                 print(f"[{dt.datetime.now():%H:%M}] {n} {key} {rec['status']} t={rec['t']} m_kb={rec['m_kb']} {rec['note'][:200]}",
                       flush=True)
             collect()

@@ -7,14 +7,18 @@
 set -u
 BENCH=${ASAP_BENCH_DIR:-/data/gardeux/asap_bench}
 # Images of the records: bench-v8.11 (fa9ee04) for most methods at 5k-500k, bench-v8.12 (1ebec5f, threaded filter)
-# for the filters and 800k-1M, bench-v8.13 (a916393, PCA reads small chunks on 2 threads) for PCA [Scanpy]. Their
-# scripts differ otherwise only in the Loom locking.
-IMAGE=${BENCH_IMAGE:-asap_run:bench-v8.13}
-COMMIT=${BENCH_COMMIT:-a916393}
+# for the filters and 800k-1M, bench-v8.13 (a916393, PCA reads small chunks on 2 threads) for PCA [Scanpy],
+# bench-v8.13b (2279859: integration with scVI and CCA / RPCA on a sketch above 50,000 cells, Find markers on de.v8.py
+# Wilcoxon) for integration CCA / RPCA / scVI, Find markers and the de.v8.py tests (now measured from a cold
+# gene-chunked copy). Their scripts differ otherwise only in the Loom locking.
+IMAGE=${BENCH_IMAGE:-asap_run:bench-v8.13b}
+COMMIT=${BENCH_COMMIT:-2279859}
 DOCKERFILE=${BENCH_DOCKERFILE:-Dockerfile.v8.13}
 # Methods whose script changed since the image of their records: measured again with $IMAGE (records keep the image
 # they were measured with, "image" in bench.json).
-RERUN=${BENCH_RERUN:-pca_sc/pca}
+RERUN=${BENCH_RERUN:-markers/asap_markers,de/wilcoxon,de/t_test,de/t_test_overestim_var,integration/cca,integration/rpca}
+# Sizes, run in this order (BENCH_SIZES="5000 10000" to run some only)
+SIZES=${BENCH_SIZES:-5000 10000 100000 200000 500000 800000 1000000}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 SRC=$BENCH/src_$COMMIT
@@ -34,4 +38,4 @@ if ! cmp -s "$BENCH/logs/src_md5.txt" "$BENCH/logs/image_md5.txt"; then
   echo "the scripts in $IMAGE are not those of $COMMIT:"; diff "$BENCH/logs/src_md5.txt" "$BENCH/logs/image_md5.txt" | head; exit 1
 fi
 echo "image $IMAGE ready, scripts = $COMMIT $(date -Is)"
-exec python3 -u "$HERE/run_bench.py" 5000 10000 100000 200000 500000 800000 1000000 --image "$IMAGE" --rerun-other-image "$RERUN"
+exec python3 -u "$HERE/run_bench.py" $SIZES --image "$IMAGE" --rerun-other-image "$RERUN"

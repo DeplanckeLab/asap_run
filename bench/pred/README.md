@@ -11,7 +11,9 @@ models, so methods have a prediction before real runs exist.
   `pred_benchmarks.json` after every run. A recorded run is skipped on restart (`--force` reruns, `--only
   step/method,...` restricts, `--rerun-other-image step/method,...` reruns those methods' records measured with
   another image). Each record keeps the image it was measured with (`image`); the step/method names, `aliases` and
-  `match` of the records are refreshed from `specs()` when the JSON is written. Data folder: `$ASAP_BENCH_DIR` (default /data/gardeux/asap_bench, regenerable).
+  `match` of the records are refreshed from `specs()` when the JSON is written. The JSON is rebuilt from every
+  `work/<size>/<step>__<method>/bench.json`: keep those files when cleaning `work/` (the working copies
+  `project.loom` are the large part). A run makes the size's working copy only if it reads it. Data folder: `$ASAP_BENCH_DIR` (default /data/gardeux/asap_bench, regenerable).
 - `launch.sh`: builds the image (below), then runs every size in the background, smallest first:
   `nohup bench/pred/launch.sh > $ASAP_BENCH_DIR/logs/bench.log 2>&1 &` (rerun the same line to resume).
 - `status.py`: prints the table.
@@ -26,16 +28,20 @@ records of December 2026 come from three images: bench-v8.11 (fa9ee04) for most 
 bench-v8.12 (1ebec5f: filter.v8.py copies on 16 threads) for the filters and 800,000-1,000,000 cells, bench-v8.13
 (a916393, measured as 5e475e0 before a rebase, same pca.v8.py: reads small chunks on 2 threads) for PCA
 [Scanpy]; otherwise these scripts differ only in the Loom locking. When a script changes, build the new commit and
-pass its methods in `BENCH_RERUN`.
+pass its methods in `BENCH_RERUN` (`BENCH_SIZES` picks the sizes and their order).
 How asap_web finds the points of a method (lib/pred_benchmarks.rb): by step and method name or `aliases` (e.g.
 `seurat_log`, the LogNormalize [Seurat] row of dev and production), or by `match`, conditions on the method's command
 (`program`, `filter_mode` / `mode` = the -T option), for methods whose name the harness cannot know (cell filtering is
 `qc_plots` on production). FilterRows has no `match`: no production method runs filter.v8.py itself.
 Peak RAM: max of GNU time's maximum RSS and the container cgroup's `anon` (sampled every 2 s).
-Methods asap_web closes from 100,000 cells (not flagged large_dataset_ok: DESeq2, CCA, RPCA) are recorded as not run
-above 99,999 cells. Gene enrichment (needs the ASAP Postgres gene sets) and metadata import are not benchmarked.
-The approximate t-test (DE and markers) caches the input layer next to the Loom; each run starts without that cache
-(moved into its run folder), so its point includes building it, as a first run does. The harness stops when less
+DESeq2, which asap_web closes from 100,000 cells (not flagged large_dataset_ok), is recorded as not run above 99,999
+cells. Integration makes a new project and has no size gate in asap_web; from v8.13 `integration.v8.R` runs CCA and
+RPCA exactly up to 50,000 cells and on a sketch above (5,000 cells per batch, the other cells projected), so their
+points from 100,000 cells are sketch runs (until v8.13 the script refused them above 200,000 cells). Gene enrichment (needs the ASAP Postgres gene sets) and metadata import are not benchmarked.
+The DE methods (Wilcoxon, the t-tests, Find markers) cache the input layer, chunked by gene, next to the Loom; each
+run starts without that cache (moved into its run folder), so its point includes building it, as a first run does
+(until 21 Dec 2026 only the approximate t-test did: the t-test points then reused the copy Wilcoxon had built, 3.6 GB
+at 1 million cells against 8.2 GB for Wilcoxon). The harness stops when less
 than 500 GB are free on the data disk, and replaces the shared working copy with a fresh one if a failed run left it
 unreadable (the broken copy is kept as `project.loom.broken_<step>_<method>`).
 DESeq2: the fixture has no gene detected in every cell, and pydeseq2 0.5.4 then switches to iterative size factors
