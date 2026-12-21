@@ -1,0 +1,45 @@
+test_all_features_shuffled (tests.test_jackstraw_exact.ExactUpdateTest.test_all_features_shuffled) ... ok
+test_arpack_solver (tests.test_jackstraw_exact.ExactUpdateTest.test_arpack_solver) ... ok
+test_arpack_solver_larger (tests.test_jackstraw_exact.ExactUpdateTest.test_arpack_solver_larger) ... ok
+test_at_least_three_features_shuffled (tests.test_jackstraw_exact.ExactUpdateTest.test_at_least_three_features_shuffled) ... ok
+test_dims_close_to_number_of_features (tests.test_jackstraw_exact.ExactUpdateTest.test_dims_close_to_number_of_features) ... ok
+test_fewer_cells_than_features (tests.test_jackstraw_exact.ExactUpdateTest.test_fewer_cells_than_features) ... ok
+test_float32_matrix (tests.test_jackstraw_exact.ExactUpdateTest.test_float32_matrix) ... ok
+test_more_cells_than_features (tests.test_jackstraw_exact.ExactUpdateTest.test_more_cells_than_features) ... ok
+test_products_by_blocks (tests.test_jackstraw_exact.ExactUpdateTest.test_products_by_blocks) ... ok
+test_replayed_shuffles (tests.test_jackstraw_exact.ExactUpdateTest.test_replayed_shuffles) ... ok
+test_seed_and_workers (tests.test_jackstraw_exact.ExactUpdateTest.test_seed_and_workers) ... ok
+test_several_batches_and_cell_blocks (tests.test_jackstraw_exact.ExactUpdateTest.test_several_batches_and_cell_blocks) ... ok
+test_shuffle_keeps_the_values_of_each_feature (tests.test_jackstraw_exact.ExactUpdateTest.test_shuffle_keeps_the_values_of_each_feature) ... ok
+test_signal_and_noise_pcs (tests.test_jackstraw_exact.ExactUpdateTest.test_signal_and_noise_pcs) ... ok
+test_uncentered_matrix (tests.test_jackstraw_exact.ExactUpdateTest.test_uncentered_matrix) ... ok
+test_bad_paths (tests.test_jackstraw_exact.LoomTest.test_bad_paths) ... ok
+test_cells_first_float32_layer (tests.test_jackstraw_exact.LoomTest.test_cells_first_float32_layer) ... read 70 features x 230 cells as float32 in 0.0 s (2 processes)
+jackstraw: read_s 0.0, gram_s 0.0, pca_s 0.0, shuffle_s 0.0, product_s 0.0, eigen_s 0.1
+ok
+test_constant_features_are_left_out (tests.test_jackstraw_exact.LoomTest.test_constant_features_are_left_out) ... read 70 features x 230 cells as float64 in 0.0 s (1 processes)
+jackstraw: read_s 0.0, gram_s 0.0, pca_s 0.0, shuffle_s 0.0, product_s 0.0, eigen_s 0.0
+ok
+test_n_pcs_capped (tests.test_jackstraw_exact.LoomTest.test_n_pcs_capped) ... read 5 features x 230 cells as float64 in 0.0 s (1 processes)
+jackstraw: read_s 0.0, gram_s 0.0, pca_s 0.0, shuffle_s 0.0, product_s 0.0, eigen_s 0.0
+ok
+test_nan_values (tests.test_jackstraw_exact.LoomTest.test_nan_values) ... read 70 features x 230 cells as float64 in 0.0 s (2 processes)
+ok
+test_outputs_one_reader (tests.test_jackstraw_exact.LoomTest.test_outputs_one_reader) ... read 70 features x 230 cells as float64 in 0.0 s (1 processes)
+jackstraw: read_s 0.0, gram_s 0.0, pca_s 0.0, shuffle_s 0.0, product_s 0.0, eigen_s 0.0
+ok
+test_outputs_parallel_readers (tests.test_jackstraw_exact.LoomTest.test_outputs_parallel_readers) ... read 70 features x 230 cells as float64 in 0.0 s (3 processes)
+jackstraw: read_s 0.0, gram_s 0.0, pca_s 0.0, shuffle_s 0.0, product_s 0.0, eigen_s 0.1
+ok
+test_too_few_features (tests.test_jackstraw_exact.LoomTest.test_too_few_features) ... read 4 features x 230 cells as float64 in 0.0 s (1 processes)
+ok
+test_empirical_pvalues (tests.test_jackstraw_exact.ScoreTest.test_empirical_pvalues) ... ok
+test_prop_test_as_r (tests.test_jackstraw_exact.ScoreTest.test_prop_test_as_r) ... ok
+test_prop_test_as_scipy (tests.test_jackstraw_exact.ScoreTest.test_prop_test_as_scipy) ... ok
+test_qq_table (tests.test_jackstraw_exact.ScoreTest.test_qq_table) ... ok
+test_score_pcs (tests.test_jackstraw_exact.ScoreTest.test_score_pcs) ... ok
+
+----------------------------------------------------------------------
+Ran 28 tests in 6.558s
+
+OK

@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "copies": 3,
+   "n_cells": 3000000,
+   "n_features": 2000,
+   "dtype": "float64",
+   "matrix_gb": 44.7,
+   "seconds": 108.4,
+   "timings": {
+    "gram_s": 18.8,
+    "pca_s": 0.7,
+    "shuffle_s": 35.5,
+    "product_s": 51.6,
+    "eigen_s": 0.7
+   },
+   "peak_gb_so_far": 55.9,
+   "n_significant_pcs": 20,
+   "read_s_of_one_copy": 18.0
+  },
+  {
+   "copies": 6,
+   "n_cells": 6000000,
+   "n_features": 2000,
+   "dtype": "float32",
+   "matrix_gb": 44.7,
+   "seconds": 469.1,
+   "timings": {
+    "gram_s": 37.9,
+    "pca_s": 0.4,
+    "shuffle_s": 120.5,
+    "product_s": 307.8,
+    "eigen_s": 1.2
+   },
+   "peak_gb_so_far": 56.5,
+   "n_significant_pcs": 20,
+   "read_s_of_one_copy": 18.0
+  }
+ ],
+ "base_cells": 1000000,
+ "workers": 16,
+ "n_pcs": 20,
+ "matrix_ram_bytes": 51539607552,
+ "shuffle_ram_bytes": 4294967296,
+ "note": "peak_gb_so_far is the peak resident memory of the process up to the end of that row; it includes the single-precision copy of the base matrix that the rows are built from"
+}

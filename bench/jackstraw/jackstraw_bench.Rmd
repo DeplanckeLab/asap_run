@@ -1,0 +1,681 @@
+---
+title: "JackStraw in ASAP: Seurat's procedure from an exact update of X'X, 5,000 to 1,000,000 cells"
+date: "`r format(Sys.Date())`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  results: "results"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+options(knitr.kable.NA = "")
+suppressMessages({
+  library(jsonlite); library(data.table); library(ggplot2); library(patchwork)
+  library(colorspace); library(farver)
+})
+res <- function(f) file.path(params$results, f)
+fmt_p <- function(p) ifelse(is.na(p), "", ifelse(p == 0, "0", formatC(p, format = "g", digits = 3)))
+fmt_n <- function(n) format(n, big.mark = ",", scientific = FALSE, trim = TRUE)
+fmt_min <- function(s) ifelse(s < 60, sprintf("%.0f s", s), ifelse(s < 3600, sprintf("%.1f min", s / 60), sprintf("%.1f h", s / 3600)))
+workers_txt <- function(w) paste0(w, ifelse(w == 1, " worker", " workers"))
+```
+
+```{r data}
+b <- fromJSON(res("jackstraw_bench.json"), simplifyDataFrame = FALSE)
+num <- function(v) if (is.null(v)) NA_real_ else as.numeric(v)
+pts <- rbindlist(lapply(b$points, function(p) {
+  ph <- p$phases
+  data.table(method = p$method, n = p$nber_cols, status = p$status, t = num(p$t), m_kb = num(p$m_kb), rss_gb = num(p$rss_kb) / 1024^2,
+             note = if (is.null(p$note)) "" else p$note, image = if (is.null(p$image)) NA_character_ else p$image,
+             reps = num(p$num_replicate),
+             read_s = num(ph$read_s), pca_s = num(ph$pca_s), object_s = num(ph$object_s), jackstraw_s = num(ph$jackstraw_s),
+             direct_s = num(ph$direct_replicate_s), details_s = num(ph$details_s), gram_s = num(ph$gram_s), shuffle_s = num(ph$shuffle_s),
+             product_s = num(ph$product_s), eigen_s = num(ph$eigen_s), write_s = num(ph$write_s),
+             pc_p = list(if (is.null(p$pc_pvalues)) NULL else as.numeric(unlist(p$pc_pvalues))),
+             variance = list(if (is.null(p$variance)) NULL else as.numeric(unlist(p$variance))))
+}))
+pts[!is.na(details_s), t := t - details_s]   # Seurat runs that also exported their draws: the export is not counted
+pts[, `:=`(minutes = t / 60, gb = m_kb / 1024^2)]
+sizes <- sort(unique(pts[method == "asap_d20"]$n))
+LIMIT_GB <- b$mem_limit_gb
+LIMIT_H <- 48
+TIMEOUT_H <- b$timeout_s / 3600
+PC_THRESH <- 0.05
+N_REP <- 100
+
+agree_files <- list.files(params$results, pattern = "^agreement_.*\\.json$", full.names = TRUE)
+agree <- lapply(agree_files, fromJSON, simplifyDataFrame = TRUE)
+names(agree) <- sapply(agree, function(a) a$summary$label)
+agree <- agree[order(names(agree) != "pbmc3k", sapply(agree, function(a) a$summary$n_cells))]
+ds_label <- function(l) sapply(l, function(x) if (x == "pbmc3k") "PBMC 3k" else paste0("Synthetic, ", fmt_n(as.integer(sub("fx_", "", x))), " cells"), USE.NAMES = FALSE)
+replay_files <- list.files(params$results, pattern = "^replay_.*\\.json$", full.names = TRUE)
+replays <- lapply(replay_files, fromJSON, simplifyDataFrame = TRUE)
+tut <- fromJSON(res("pbmc3k_tutorial.json"))
+pub <- fread(res("pbmc3k_tutorial_published.tsv"), skip = "pc\t")
+exact <- as.data.table(fromJSON(res("exactness.json"))$rows)
+tests_txt <- readLines(res("unit_tests.txt"))
+n_tests <- as.integer(sub("^Ran ([0-9]+) tests.*", "\\1", grep("^Ran [0-9]+ tests", tests_txt, value = TRUE)))
+tests_ok <- any(grepl("^OK", tests_txt))
+sig_txt <- function(v) {   # 1,2,3,7 -> "1-3, 7"
+  v <- sort(unique(as.integer(v))); if (!length(v)) return("none")
+  g <- cumsum(c(1, diff(v) != 1))
+  paste(tapply(v, g, function(x) if (length(x) > 1) paste0(x[1], "-", x[length(x)]) else as.character(x)), collapse = ", ")
+}
+```
+
+```{r seurat_model}
+# ── Seurat beyond the sizes it could be run at: a model fitted on the measured runs ─────────────────────────────
+# One replicate (JackRandom) copies the scaled matrix and runs a truncated SVD over all cells, so its time and the
+# memory of a worker grow with the number of cells. Measured:
+#   - full runs of 100 replicates with several workers (seurat_mc<W>): 16 workers up to the size that fits, fewer
+#     workers above;
+#   - probes with one worker (seurat_seq_r3): read, RunPCA, JackStraw with 1 replicate, 2 direct calls of JackRandom.
+# Model, for n cells and w workers:
+#   time(n, w)   = fixed(n) + ceiling(100 / w) * t_rep(n) * slow(w)      fixed = read + object + RunPCA
+#   memory(n, w) = m_one(n) + (w - 1) * m_worker(n)
+# t_rep (one replicate alone), fixed and m_one (peak memory with one worker) are the probe's values at the sizes
+# probed, and fits on the probes elsewhere (power laws of n for the times, a line in n for the memory).
+# slow(w) = 1 + a (w - 1) and m_worker (a line in n) come from the full runs. Fits minimise relative errors.
+mc <- pts[method == "seurat_mc16_d20"]
+mc_ok <- mc[status == "ok"]
+mc_stop <- head(mc[!status %in% c("ok", "not_run")][order(n)], 1)
+dflt <- pts[method == "seurat_mc16_default_d20"]
+probe <- pts[method == "seurat_seq_r3_d20" & status == "ok" & !is.na(direct_s)][order(n)]
+# One worker: Seurat runs in the R process itself, whose peak resident memory is the figure wanted. The container's
+# peak is higher only while the wrapper reads the Loom with 16 forked readers, before Seurat starts.
+probe[, `:=`(gb_container = gb, gb = rss_gb)]
+probe_stop <- head(pts[method == "seurat_seq_r3_d20" & !status %in% c("ok", "not_run")][order(n)], 1)
+full <- pts[grepl("^seurat_mc[0-9]+_d20$", method) & status == "ok"]
+full[, w := as.integer(sub("^seurat_mc([0-9]+).*", "\\1", method))]
+seu <- full[, .SD[which.min(t)], by = n][order(n)]   # Seurat's fastest measured run at each size
+plaw <- function(x, y) { f <- lm(log(y) ~ log(x)); function(n) unname(exp(coef(f)[1] + coef(f)[2] * log(n))) }
+plaw_exp <- function(x, y) unname(coef(lm(log(y) ~ log(x)))[2])
+line_fit <- function(x, y) lm(y ~ x, weights = 1 / y^2)   # y = a + b x, relative errors
+line_fun <- function(f) function(n) pmax(unname(coef(f)[1] + coef(f)[2] * n), 0)
+have_model <- nrow(probe) >= 3 && nrow(full) >= 2
+if (have_model) {
+  probe[, fixed_s := read_s + object_s + pca_s]
+  measured_or <- function(col, fit) function(n) sapply(n, function(v) if (v %in% probe$n) probe[n == v][[col]] else fit(v))
+  t_rep <- measured_or("direct_s", plaw(probe$n, probe$direct_s))
+  fixed <- measured_or("fixed_s", plaw(probe$n, probe$fixed_s))
+  m_one <- measured_or("gb", line_fun(line_fit(probe$n, probe$gb)))
+  t_rep_exp <- plaw_exp(probe$n, probe$direct_s)
+  fixed_exp <- plaw_exp(probe$n, probe$fixed_s)
+  full <- merge(full, probe[, .(n, t1 = direct_s, m1 = gb)], by = "n")
+  full[, round_s := jackstraw_s / ceiling(reps / w)]            # wall time of one replicate while w run side by side
+  full[, slow := round_s / t1]
+  full[, m_worker := (gb - m1) / (w - 1)]
+  slow_a <- full[, sum((slow - 1) * (w - 1)) / sum((w - 1)^2)]  # least squares through slow(1) = 1
+  slow <- function(w) 1 + slow_a * (w - 1)
+  m_worker_fit <- line_fit(full$n, full$m_worker)
+  m_worker <- line_fun(m_worker_fit)
+  mem <- function(n, w) m_one(n) + (w - 1) * m_worker(n)
+  tim <- function(n, w, reps = N_REP) fixed(n) + ceiling(reps / w) * t_rep(n) * slow(w)
+  full[, `:=`(model_s = mapply(tim, n, w, reps), model_gb = mapply(mem, n, w))]
+  # Out-of-sample check: the largest full run, predicted by the model fitted on the other full runs
+  loo <- NULL
+  if (nrow(full) >= 4) {
+    top_full <- full[order(-n)][1]
+    rest <- full[!(n == top_full$n & w == top_full$w)]
+    a_rest <- rest[, sum((slow - 1) * (w - 1)) / sum((w - 1)^2)]
+    mw_rest <- line_fun(line_fit(rest$n, rest$m_worker))
+    loo <- data.table(n = top_full$n, w = top_full$w, t = top_full$t, gb = top_full$gb,
+                      pred_s = fixed(top_full$n) + ceiling(top_full$reps / top_full$w) * t_rep(top_full$n) * (1 + a_rest * (top_full$w - 1)),
+                      pred_gb = m_one(top_full$n) + (top_full$w - 1) * mw_rest(top_full$n))
+  }
+  # Seurat's best case within the memory limit: the number of workers that gives the shortest run
+  best <- rbindlist(lapply(sizes, function(n) {
+    w_ok <- Filter(function(w) mem(n, w) <= LIMIT_GB, 1:16)
+    if (!length(w_ok)) return(data.table(n = n, w = 1L, hours = tim(n, 1) / 3600, gb = mem(n, 1), fits_gb = FALSE))
+    hrs <- sapply(w_ok, function(w) tim(n, w)) / 3600
+    i <- which.min(hrs)
+    data.table(n = n, w = as.integer(w_ok[i]), hours = hrs[i], gb = mem(n, w_ok[i]), fits_gb = TRUE)
+  }))
+  best[, fits := fits_gb & hours <= LIMIT_H]
+  best[, basis := fifelse(n %in% seu$n, "size measured in full", fifelse(n %in% probe$n, "3 replicates measured", "no measurement"))]
+  seurat_capacity <- if (any(best$fits)) max(best[fits == TRUE]$n) else NA
+  seurat_first_out <- best[fits == FALSE, if (.N) min(n) else NA]
+}
+asap <- pts[method == "asap_d20" & status == "ok"][order(n)]
+asap50 <- pts[method == "asap_d50" & status == "ok"][order(n)]
+cmp <- merge(seu[, .(n, w, seurat_s = t, seurat_gb = gb, seurat_js_s = jackstraw_s)], asap[, .(n, asap_s = t, asap_gb = gb)], by = "n")
+cmp[, speedup := seurat_s / asap_s]
+big <- asap[n == max(n)]
+big50 <- asap50[n == max(n)]
+top <- cmp[n == max(n)]
+```
+
+```{r capacity_data}
+MATRIX_GB <- 48   # MATRIX_RAM_BYTES of jackstraw.v8.py; replaced below by the value the script reports
+sp_file <- res("single_precision.json")
+have_sp <- file.exists(sp_file)
+if (have_sp) {
+  spj <- fromJSON(sp_file)
+  MATRIX_GB <- spj$matrix_ram_bytes / 1024^3
+}
+cc_file <- res("capacity.json")
+have_cc <- file.exists(cc_file)
+if (have_cc) {
+  ccj <- fromJSON(cc_file, simplifyDataFrame = FALSE)
+  cc <- rbindlist(lapply(ccj$rows, function(r) data.table(
+    cells = r$n_cells, precision = ifelse(r$dtype == "float64", "double", "single"), matrix_gb = r$matrix_gb,
+    gram_s = r$timings$gram_s, shuffle_s = r$timings$shuffle_s, product_s = r$timings$product_s, eigen_s = r$timings$eigen_s,
+    seconds = r$seconds, peak_gb = r$peak_gb_so_far, read_one = r$read_s_of_one_copy, copies = r$copies)))
+  cc_top <- cc[cells == max(cells)]
+  # cells above which a batch of replicates (SHUFFLE_RAM_BYTES of permuted rows) holds fewer replicates than workers
+  small_batch_from <- floor(ccj$shuffle_ram_bytes / (8 * max(3, floor(b$features * 0.01)) * ccj$workers))
+}
+max_cells_double <- floor(MATRIX_GB * 1024^3 / 8 / b$features)
+max_cells_single <- floor(MATRIX_GB * 1024^3 / 4 / b$features)
+# Seurat with one worker: cells at which the line fitted on the probes' memory reaches the limit
+seurat_mem_cells <- if (have_model) { f1 <- line_fit(probe$n, probe$gb); unname((LIMIT_GB - coef(f1)[1]) / coef(f1)[2]) } else NA
+seurat_gb_per_100k <- if (have_model) unname(coef(f1)[2]) * 1e5 else NA
+```
+
+## Summary
+
+- **What was built.** `python/jackstraw.v8.py` runs Seurat's JackStraw and ScoreJackStraw (Seurat `r tut$seurat_version`,
+  code read from the image) without rerunning a PCA over the cells: shuffling a few features changes only their rows
+  and columns of X'X, so each replicate is an exact low-rank update of one features x features eigenproblem.
+- **It is exact.** With the same draws it equals a full PCA of the shuffled matrix to
+  `r formatC(max(exact$max_abs_diff_fake), format = "e", digits = 0)` on the loadings (`r n_tests` unit tests,
+  `r if (tests_ok) "all passing" else "NOT all passing"`). Fed with the very features and permutations Seurat drew, it
+  returns Seurat's PC p-values on `r paste(c(ds_label(names(agree)), sapply(replays, function(a) ds_label(a$summary$label))), collapse = "; ")`
+  (largest difference `r formatC(max(sapply(c(agree, replays), function(a) a$summary$replay_log10p_max_abs_diff)), format = "e", digits = 0)`
+  in log10 p).
+- **Speed.** At `r fmt_n(top$n)` cells, the largest size at which Seurat was run in full (`r workers_txt(top$w)`),
+  Seurat took `r fmt_min(top$seurat_s)` and `r round(top$seurat_gb, 1)` GB, `jackstraw.v8.py` `r fmt_min(top$asap_s)`
+  and `r round(top$asap_gb, 1)` GB (`r round(top$speedup)` times faster). At `r fmt_n(big$n)` cells `jackstraw.v8.py`
+  takes `r fmt_min(big$t)` and `r round(big$gb, 1)` GB for 20 PCs, `r fmt_min(big50$t)` and `r round(big50$gb, 1)` GB
+  for 50`r if (have_model) paste0("; Seurat would take ", fmt_min(best[n == big$n]$hours * 3600), " and ", round(best[n == big$n]$gb), " GB there with ", workers_txt(best[n == big$n]$w), " (", nrow(probe[n == big$n]) * 3, " replicates measured, 100 extrapolated)") else ""`.
+- **Capacity under ASAP's limits (`r LIMIT_GB` GB, `r LIMIT_H / 24` days, 16 CPUs).** `jackstraw.v8.py`: every size
+  tested, up to `r fmt_n(big$n)` cells; the script accepts up to `r fmt_n(max_cells_single)` cells x
+  `r fmt_n(b$features)` features`r if (have_cc) paste0(", and its computation was measured at ", fmt_n(cc_top$cells), " cells on a repeated matrix (", fmt_min(cc_top$seconds), ", ", round(cc_top$peak_gb), " GB, reading not included)") else ""`.
+  Seurat with 16 workers:
+  `r if (nrow(mc_stop)) paste0("refused at ", fmt_n(mc_stop$n), " cells (", mc_stop$note, ")") else "no size failed"`.
+  `r if (nrow(seu[w < 16])) paste0("With fewer workers it was run in full up to ", fmt_n(max(seu$n)), " cells (", workers_txt(seu[n == max(n)]$w), ", ", fmt_min(seu[n == max(n)]$t), ", ", round(seu[n == max(n)]$gb), " GB).") else ""`
+  `r if (have_model) paste0("Beyond, by a model fitted on the measured runs, it fits up to ", fmt_n(seurat_capacity), " cells (", fmt_min(best[n == seurat_capacity]$hours * 3600), " with ", workers_txt(best[n == seurat_capacity]$w), ")", if (!is.na(seurat_first_out)) paste0(" and not at ", fmt_n(seurat_first_out), " cells") else paste0(", and its memory would reach ", LIMIT_GB, " GB at about ", fmt_n(signif(seurat_mem_cells, 2)), " cells"), ".") else ""`
+
+## 1. Method
+
+Seurat's `JackStraw` (Chung & Storey 2015) repeats `num.replicate` = 100 times: draw `prop.freq` = 1% of the PCA
+features (at least 3), permute each of them over the cells on its own, rerun `RunPCA` on the modified scaled matrix,
+keep the loadings of the permuted features. `ScoreJackStraw` then gives every feature an empirical p-value per PC
+(fraction of those null loadings larger in absolute value than its own) and every PC a p-value (`prop.test` of the
+number of features with p <= `score.thresh` = 1e-5 against the number expected from uniform p-values).
+
+`RunPCA` does not centre the scaled matrix X (cells x features): its loadings are the top eigenvectors of A = X'X.
+Replacing the columns S of X by permuted columns P gives a matrix X~ whose cross-product differs from A only in the
+rows and columns S: A~[i, j] = A[i, j] outside S, A~[:, S] = X~'P. This holds for any X (nothing relies on centred
+features) and is an update of rank at most 2|S|. So one replicate needs the product X'P (cells x features x |S|) and
+the top eigenvectors of a features x features matrix, not a PCA over the cells. `jackstraw.v8.py` goes one step
+further: in the eigenbasis of A (computed once), A~ is a diagonal matrix plus a matrix of rank 2|S|, and ARPACK finds
+its top eigenvectors with products that cost features x 2|S|.
+
+The procedure, the null distribution and the scores are Seurat's. Two things differ: the random number generator
+(numpy instead of R, so the draws are not the same) and the eigensolver (to machine precision, where Seurat's
+`RunPCA` uses the truncated SVD of `irlba` with tolerance 1e-5).
+
+```{r exact_table}
+knitr::kable(exact[, .(features = n_features, cells = n_cells, PCs = n_pcs, replicates, `shuffled per replicate` = n_shuffled,
+                       storage = dtype, solver, `max abs difference, null loadings` = formatC(max_abs_diff_fake, format = "e", digits = 1),
+                       `max abs difference, real loadings` = formatC(max_abs_diff_loadings, format = "e", digits = 1),
+                       `empirical p identical` = empirical_p_identical, `PC p-values identical` = pc_pvalues_identical,
+                       `fast (s)` = fast_s, `naive (s)` = naive_s)],
+             caption = "jackstraw.v8.py against a naive JackStraw (full SVD of the shuffled matrix for every replicate, same draws) on random matrices (exactness_check.py).")
+```
+
+## 2. Same draws as Seurat: same result
+
+`JackRandom` is seeded with the replicate number, so the features and permutations Seurat draws can be exported
+(`seurat_jackstraw.R --export_shuffles`, checked against `MatrixRowShuffle`) and replayed by `jackstraw.v8.py`.
+
+```{r replay_table}
+replay <- rbindlist(lapply(c(agree, replays), function(a) {
+  pc <- as.data.table(a$per_pc)
+  sig <- pc[seurat_p < PC_THRESH]$pc
+  data.table(dataset = ds_label(a$summary$label), cells = fmt_n(a$summary$n_cells), features = fmt_n(a$summary$n_features),
+             replicates = a$summary$num_replicate,
+             n_same = sum(abs(log10(pmax(pc$replay_p, 1e-300)) - log10(pmax(pc$seurat_p, 1e-300))) < 1e-9), n_pc = nrow(pc),
+             same_sig = a$summary$same_significant_replay,
+             id_lead = mean(pc[pc <= 15]$emp_p_identical), id_last = mean(pc[pc > 15]$emp_p_identical),
+             fake_lead = max(pc[pc <= 15]$fake_max_abs_diff), fake_last = max(pc[pc > 15]$fake_max_abs_diff),
+             emp_max = a$summary$replay_emp_p_max_abs_diff, seurat_sig = sig_txt(sig), replay_sig = sig_txt(a$summary$significant_replay))
+}))
+knitr::kable(replay[, .(dataset, cells, features, replicates, `PCs with the same p-value (of 20)` = n_same,
+                        `significant PCs, Seurat` = seurat_sig, `significant PCs, replay` = replay_sig,
+                        `empirical p identical, PCs 1-15` = sprintf("%.2f%%", 100 * id_lead),
+                        `empirical p identical, PCs 16-20` = sprintf("%.1f%%", 100 * id_last),
+                        `largest difference of null loadings, PCs 1-15` = formatC(fake_lead, format = "e", digits = 0),
+                        `same, PCs 16-20` = formatC(fake_last, format = "e", digits = 0))],
+             caption = "jackstraw.v8.py replaying Seurat's draws, against Seurat's JackStraw + ScoreJackStraw (dims = 20). Significant: p < 0.05.")
+```
+
+With Seurat's draws, `jackstraw.v8.py` returns Seurat's p-value for `r sum(replay$n_same)` of the `r sum(replay$n_pc)`
+PCs, and the same set of significant PCs in `r sum(replay$same_sig)` of the `r nrow(replay)` data sets
+(`r paste(sprintf("%s: PCs %s", replay$dataset, replay$seurat_sig), collapse = "; ")`). The two differ only through
+the eigensolver. Seurat's `RunPCA` uses the truncated SVD of `irlba` (tolerance 1e-5), which leaves the vectors of
+the last PCs, whose singular values lie close together, less precise than the leading ones; the eigenvectors here
+are exact. The null loadings agree to `r formatC(max(replay$fake_lead), format = "e", digits = 0)` or better on PCs 1
+to 15 and to `r formatC(max(replay$fake_last), format = "e", digits = 0)` on PCs 16 to 20. On those last PCs
+`r sprintf("%.0f%% to %.0f%%", 100 * min(1 - replay$id_last), 100 * max(1 - replay$id_last))` of the empirical
+p-values of the features differ, by at most `r max(replay$emp_max)`, and no PC p-value changes.
+
+## 3. Positive control: the PBMC 3k tutorial
+
+`pbmc3k_tutorial.R` runs the code of Seurat's PBMC 3k tutorial on the 10x matrices
+(`r fmt_n(tut$n_features)` features x `r fmt_n(tut$n_cells)` cells after its filters, as in the tutorial) up to
+`ScoreJackStraw`. The tutorial prints its JackStraw p-values in the legend of its `JackStrawPlot` (PCs 1 to 15).
+
+```{r pbmc_table}
+pb <- as.data.table(agree[["pbmc3k"]]$per_pc)
+tab <- merge(pb[, .(pc, seurat_p, replay_p, asap_p, seurat_n_sig, asap_n_sig)], pub, by = "pc", all.x = TRUE)
+tab[, rerun_p := tut$pc_pvalues[pc]]
+tab[, same_as_published := !is.na(published_p) & abs(rerun_p / published_p - 1) < 0.01]
+n_pub <- sum(!is.na(tab$published_p)); n_same <- sum(tab$same_as_published)
+diff_pub <- tab[!is.na(published_p) & !same_as_published]
+knitr::kable(tab[, .(PC = pc, `tutorial figure (Seurat 4.3)` = fmt_p(published_p), `tutorial code rerun` = fmt_p(rerun_p),
+                     `Seurat on the Loom` = fmt_p(seurat_p), `jackstraw.v8.py, Seurat's draws` = fmt_p(replay_p),
+                     `jackstraw.v8.py, own draws` = fmt_p(asap_p))],
+             caption = "PBMC 3k, JackStraw p-value per PC. Columns 2-3: the tutorial object (features in variable-feature order). Columns 4-6: the same scaled values read from a project Loom (features in gene order, so Seurat draws other features).",
+             align = "r")
+sig_tut <- which(tut$pc_pvalues < PC_THRESH)
+sig_loom <- agree[["pbmc3k"]]$summary$significant_seurat
+```
+
+Rerun with Seurat `r tut$seurat_version`, the tutorial code gives the published p-value for `r n_same` of the
+`r n_pub` PCs of the figure (the others: `r if (nrow(diff_pub)) paste(sprintf("PC %d, %s against %s", diff_pub$pc, fmt_p(diff_pub$rerun_p), fmt_p(diff_pub$published_p)), collapse = "; ") else "none"`),
+and the drop the tutorial describes after the first 10 to 12 PCs. The Loom holds the same scaled values with the
+features in gene order: Seurat then draws other features in each replicate, and its own p-values move as much as
+between two unrelated runs (columns 3 and 4). With Seurat's draws `jackstraw.v8.py` returns column 4 exactly.
+
+## 4. Own draws: statistical agreement
+
+With its own draws `jackstraw.v8.py` cannot return Seurat's numbers, and neither can Seurat with other seeds. The
+JackStraw p-value of a PC depends on how many features exceed every null value, a count that varies from run to run.
+The comparison is therefore between runs: Seurat's `JackStraw`, the body of `JackStraw` run twice more with other
+seeds, and five runs of `jackstraw.v8.py` (seeds 42, 1, 2, 3, 4).
+
+```{r colours}
+# Okabe-Ito colours; every series is also encoded by shape and line type.
+pal <- c("ASAP" = "#0072B2", "ASAP50" = "#56B4E9", "Seurat" = "#E69F00", "ref" = "#000000")
+cvd_min <- function(cols) min(sapply(list(identity, deutan, protan, tritan), function(f) {
+  cc <- decode_colour(f(unname(cols))); d <- compare_colour(cc, cc, "rgb", method = "cie2000"); min(d[upper.tri(d)])
+}))
+min_de <- cvd_min(pal)
+stopifnot(min_de >= 12)
+```
+
+```{r agreement_fig, fig.width = 180 / 25.4, fig.height = 160 / 25.4, dpi = 200}
+runs <- rbindlist(lapply(agree, function(a) {
+  s <- rbindlist(lapply(seq_len(nrow(a$seurat_runs)), function(i) data.table(tool = "Seurat", run = i, pc = seq_along(a$seurat_runs$pc_pvalues[[i]]), p = a$seurat_runs$pc_pvalues[[i]], n_sig = a$seurat_runs$n_sig[[i]])))
+  x <- rbindlist(lapply(seq_len(nrow(a$asap_seeds)), function(i) data.table(tool = "ASAP", run = i, pc = seq_along(a$asap_seeds$pc_pvalues[[i]]), p = a$asap_seeds$pc_pvalues[[i]], n_sig = a$asap_seeds$n_sig[[i]])))
+  cbind(dataset = ds_label(a$summary$label), rbind(s, x))
+}))
+runs[, dataset := factor(dataset, unique(dataset))]
+CAP <- 320   # p-values below 1e-320 (0 in double precision) are drawn at the top
+runs[, mlp := pmin(CAP, -log10(pmax(p, 10^-CAP)))]
+rng <- runs[, .(lo = min(mlp), hi = max(mlp), mid = median(mlp)), by = .(dataset, tool, pc)]
+dodge <- c(Seurat = -0.17, ASAP = 0.17)
+rng[, x := pc + dodge[tool]]
+lab_tool <- c(Seurat = "Seurat (3 runs)", ASAP = "jackstraw.v8.py (5 runs)")
+p_scores <- ggplot(rng, aes(x, mid, colour = tool, shape = tool)) +
+  geom_hline(yintercept = -log10(PC_THRESH), linetype = "dashed", colour = "grey40", linewidth = 0.3) +
+  geom_linerange(aes(ymin = lo, ymax = hi), linewidth = 0.5) +
+  geom_point(size = 1.3) +
+  scale_y_continuous(trans = "sqrt", breaks = c(0, 1.3, 10, 50, 100, 200, 320), labels = c("0", "1.3", "10", "50", "100", "200", "\u2265320"),
+                     limits = c(0, CAP * 1.02), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = c(1, 5, 10, 15, 20)) +
+  scale_colour_manual(values = c(Seurat = pal[["Seurat"]], ASAP = pal[["ASAP"]]), labels = lab_tool, name = NULL) +
+  scale_shape_manual(values = c(Seurat = 17, ASAP = 16), labels = lab_tool, name = NULL) +
+  facet_wrap(~dataset, nrow = 1) +
+  labs(x = "Principal component", y = "JackStraw p-value of the PC (-log10, range over runs)") +
+  theme_classic(base_size = 8) +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold", hjust = 0, size = 8),
+        legend.position = "top", legend.justification = "left", legend.margin = margin(0, 0, 0, 0),
+        legend.key.size = unit(3.5, "mm"), panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.25),
+        axis.line = element_line(linewidth = 0.3), axis.ticks = element_line(linewidth = 0.3))
+
+# QQ curves as JackStrawPlot draws them (first run of each tool): last significant PC, the next one, the last one
+qq_pcs <- function(a) {
+  pc <- as.data.table(a$per_pc)
+  lead <- which(pc$seurat_p >= PC_THRESH)[1] - 1
+  if (is.na(lead)) lead <- nrow(pc)
+  unique(pmin(pmax(c(lead, lead + 1, nrow(pc)), 1), nrow(pc)))
+}
+qq <- rbindlist(lapply(agree, function(a) {
+  js_ <- qq_pcs(a)
+  rbindlist(lapply(seq_along(js_), function(i) rbind(
+    data.table(tool = "Seurat", slot = i, pc = js_[i], theo = a$qq$theoretical, emp = a$qq$seurat[js_[i], ]),
+    data.table(tool = "ASAP", slot = i, pc = js_[i], theo = a$qq$theoretical, emp = a$qq$asap[js_[i], ]))))[, dataset := ds_label(a$summary$label)]
+}))
+qq[, dataset := factor(dataset, levels(runs$dataset))]
+qq <- qq[theo <= 0.3 & emp <= 0.1]
+qq_lab <- unique(qq[, .(dataset, slot, pc)])
+p_qq <- ggplot(qq, aes(emp, theo, colour = tool, linetype = tool)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dotted", colour = "grey60", linewidth = 0.25) +
+  geom_line(linewidth = 0.4) +
+  geom_text(data = qq_lab, aes(x = 0.002, y = 0.3, label = paste("PC", pc)), inherit.aes = FALSE, size = 2.3, hjust = 0, vjust = 1, colour = "grey25") +
+  scale_colour_manual(values = c(Seurat = pal[["Seurat"]], ASAP = pal[["ASAP"]]), guide = "none") +
+  scale_linetype_manual(values = c(Seurat = "solid", ASAP = "22"), guide = "none") +
+  scale_x_continuous(limits = c(0, 0.1), breaks = c(0, 0.05, 0.1), labels = c("0", "0.05", "0.1")) +
+  scale_y_continuous(limits = c(0, 0.3), breaks = c(0, 0.15, 0.3), labels = c("0", "0.15", "0.3")) +
+  facet_grid(slot ~ dataset) +
+  labs(x = "Empirical p-value of the features (sorted)", y = "Uniform quantile") +
+  theme_classic(base_size = 7) +
+  theme(strip.background = element_blank(), strip.text = element_blank(), panel.spacing.y = unit(1.5, "mm"),
+        axis.line = element_line(linewidth = 0.25), axis.ticks = element_line(linewidth = 0.25),
+        axis.title = element_text(colour = "grey25"), axis.text = element_text(colour = "grey35"))
+fig_agree <- p_scores / p_qq + plot_layout(heights = c(1.7, 1)) + plot_annotation(tag_levels = "a") &
+  theme(plot.tag = element_text(face = "bold", size = 9))
+ggsave("jackstraw_agreement.png", fig_agree, width = 180, height = 160, units = "mm", dpi = 300, bg = "white")
+fig_agree
+```
+
+**Agreement of jackstraw.v8.py with Seurat on independent draws.** (a) JackStraw p-value of each PC: median and
+range over the runs of each tool; dashed line, p = `r PC_THRESH`; p-values of 0 are drawn at 320. (b) The curves of
+`JackStrawPlot` (sorted empirical p-values of the features against uniform quantiles) for the last PC that Seurat
+finds significant, the next one and the last one, first run of each tool: Seurat solid, `jackstraw.v8.py` dashed;
+dotted line, uniform p-values. Smallest CIEDE2000 distance between the colours under normal, deutan, protan and
+tritan vision: `r round(min_de, 1)`.
+
+```{r sig_table}
+sig_tab <- runs[, .(significant = sig_txt(pc[p < PC_THRESH])), by = .(dataset, tool, run)]
+sig_sum <- sig_tab[, .(runs = .N, sets = paste(unique(significant), collapse = " | ")), by = .(dataset, tool)]
+sig_sum[, tool := ifelse(tool == "ASAP", "jackstraw.v8.py", tool)]
+knitr::kable(sig_sum[, .(dataset, tool, runs, `PCs with p < 0.05 (one set per distinct result)` = sets)],
+             caption = "Significant PCs per run.")
+ks <- rbindlist(lapply(agree, function(a) as.data.table(a$per_pc)[, .(dataset = ds_label(a$summary$label), pc, null_ks, null_ks_p, qq_max_abs_diff)]))
+ks_sum <- ks[, .(`largest KS distance between the null distributions` = round(max(null_ks), 3),
+                 `PCs with KS p < 0.05 (of 20; 1 expected by chance)` = sum(null_ks_p < 0.05),
+                 `largest gap between the two QQ curves` = round(max(qq_max_abs_diff), 3)), by = dataset]
+knitr::kable(ks_sum, caption = "Null |loadings| of jackstraw.v8.py (seed 42) against Seurat's, per PC (two-sample Kolmogorov-Smirnov, 2,000 values each), and largest difference between the sorted empirical p-values.")
+core <- runs[, .(all_runs = all(p < PC_THRESH), any_run = any(p < PC_THRESH)), by = .(dataset, pc)]
+core_sum <- core[, .(always = sig_txt(pc[all_runs]), sometimes = sig_txt(pc[any_run & !all_runs])), by = dataset]
+varies <- sig_tab[, .(n_sets = uniqueN(significant)), by = .(dataset, tool)]
+both_vary <- as.character(varies[, .(both = all(n_sets > 1)), by = dataset][both == TRUE]$dataset)
+spread <- rng[hi < CAP, .(orders = max(hi - lo)), by = tool]
+```
+
+PCs significant in every run of both tools: `r paste(sprintf("%s, PCs %s", core_sum$dataset, core_sum$always), collapse = "; ")`.
+PCs significant in some runs only: `r paste(sprintf("%s, %s", core_sum$dataset, ifelse(core_sum$sometimes == "none", "none", paste("PCs", core_sum$sometimes))), collapse = "; ")`.
+`r if (length(both_vary)) paste0("On ", paste(both_vary, collapse = " and "), " the set changes between runs of Seurat itself, as it does between runs of jackstraw.v8.py: those PCs sit at the threshold.") else ""`
+Of the `r nrow(ks)` comparisons of null distributions (one per PC and data set), `r sum(ks$null_ks_p < 0.05)` have
+a Kolmogorov-Smirnov p-value below 0.05, for `r round(0.05 * nrow(ks))` expected by chance. The p-value of a PC is
+another matter: between runs it moves by up to `r round(spread[tool == "Seurat"]$orders)` orders of magnitude for
+Seurat (`r max(runs[tool == "Seurat"]$run)` runs) and `r round(spread[tool == "ASAP"]$orders)` for `jackstraw.v8.py`
+(`r max(runs[tool == "ASAP"]$run)` runs), because the count of features above every null value changes with the
+draws. It tells whether a PC is significant, not by how much.
+
+```{r bench_agree}
+edge <- function(n, g = b$features) (1 + sqrt(g / n))^2   # largest variance of a PC of independent unit-variance features (Marchenko-Pastur)
+sz <- merge(pts[method == "asap_d20" & status == "ok", .(n, a = pc_p, variance)],
+            seu[, .(n, s = pc_p, seurat_w = w)], by = "n", all.x = TRUE)
+sz_tab <- sz[, .(asap = sig_txt(which(a[[1]] < PC_THRESH)), seurat = if (is.null(s[[1]])) "" else sig_txt(which(s[[1]] < PC_THRESH)),
+                 var13 = variance[[1]][13], var14 = variance[[1]][14], var1 = variance[[1]][1]), by = n]
+sz_tab[, bound := edge(n)]
+a50 <- pts[method == "asap_d50" & status == "ok", .(asap50 = sig_txt(which(pc_p[[1]] < PC_THRESH))), by = n]
+sz_tab <- merge(sz_tab, a50, by = "n", all.x = TRUE)
+knitr::kable(sz_tab[, .(cells = fmt_n(n), `variance of PC 13` = round(var13, 2), `variance of PC 14` = round(var14, 2),
+                        `largest variance expected from independent features` = round(bound, 2),
+                        `Seurat, 20 PCs tested` = seurat, `jackstraw.v8.py, 20 PCs tested` = asap,
+                        `jackstraw.v8.py, 50 PCs tested` = asap50)], align = "r",
+             caption = "Benchmark runs (synthetic projects, 100 replicates): PCs with a JackStraw p-value below 0.05 at each size. Seurat: the sizes it was run at in full.")
+same_sizes <- sz_tab[seurat != ""]
+weak_from <- sz_tab[var14 > bound, min(n)]
+all20_from <- sz_tab[asap == "1-20", min(n)]
+seurat_all20 <- sz_tab[seurat == "1-20"]$n
+# PCs standing clear of noise at every size: variance above twice the bound
+n_strong <- unique(sz[, .(k = sum(variance[[1]] > 2 * edge(n))), by = n]$k)
+stopifnot(length(n_strong) == 1, n_strong == 13)   # the table above shows PCs 13 and 14: the last strong one and the next
+```
+
+At the `r nrow(same_sizes)` sizes where Seurat was run in full (`r paste(fmt_n(same_sizes$n), collapse = ", ")`
+cells), the two tools find the same significant PCs in `r sum(same_sizes$asap == same_sizes$seurat)` of them. The synthetic projects
+hold `r n_strong` strong PCs (variance `r round(min(sz_tab$var13), 1)` to `r round(max(sz_tab$var1), 1)`), significant at every
+size. The next PCs explain little, but more than noise would once there are enough cells: from
+`r fmt_n(weak_from)` cells on, the variance of PC 14 exceeds (1 + sqrt(features / cells))^2, the largest value
+independent features would give, and from `r fmt_n(all20_from)` cells on all 20 PCs are significant
+`r if (length(seurat_all20)) paste0("(for Seurat too, at ", paste(fmt_n(seurat_all20), collapse = " and "), " cells)") else "(Seurat was not run in full at those sizes)"`.
+JackStraw measures significance, not effect size: on a large project it flags structure that carries very little
+variance.
+
+## 5. Benchmark
+
+Synthetic projects of bench/pred (`r fmt_n(b$genes)` genes, `r fmt_n(b$features)` HVG, 12 cell types), scaled with ASAP's `scaling.v8.R`
+(Seurat ScaleData on the HVG). One run per method and size in the image `r unique(na.omit(pts$image))[1]` with the
+working tree's scripts mounted, `docker run --cpus 16 --memory `r LIMIT_GB`g`, thread variables at 16, wall time and
+maximum resident set by `/usr/bin/time`, container memory sampled every 2 s. Each run includes reading the scaled
+layer from the Loom and the PCA it needs: `jackstraw.v8.py` computes the eigenvectors of X'X and writes its results
+into the Loom; Seurat runs `RunPCA`, `JackStraw` and `ScoreJackStraw` on the same values.
+
+Seurat is given its best case: 16 workers (`future::plan(multicore)`; its R uses the reference BLAS, one thread, so
+the workers are its only parallelism), `RunPCA` with 20 PCs (the fewest that `JackStraw(dims = 20)` needs; the
+default is 50), and `options(future.globals.method = "ordered")` (see "Seurat with its defaults" below). A Seurat
+run is stopped at `r TIMEOUT_H` h or `r LIMIT_GB` GB, and the series stops at the first size that fails.
+
+```{r bench_table}
+lab_m <- c(asap_d20 = "jackstraw.v8.py, 20 PCs", asap_d50 = "jackstraw.v8.py, 50 PCs", seurat_mc16_d20 = "Seurat, 20 PCs, 16 workers")
+for (w in sort(setdiff(unique(as.integer(sub("^seurat_mc([0-9]+)_d20$", "\\1", grep("^seurat_mc[0-9]+_d20$", pts$method, value = TRUE)))), 16), decreasing = TRUE))
+  lab_m[paste0("seurat_mc", w, "_d20")] <- paste0("Seurat, 20 PCs, ", w, " workers")
+st_lab <- function(s) fifelse(s == "ok", "ok", fifelse(s == "out_of_memory", paste0("refused: above ", LIMIT_GB, " GB"),
+                      fifelse(s == "timeout", paste0("timeout: above ", TIMEOUT_H, " h"), fifelse(s == "not_run", "not run (extrapolated below)", s))))
+bt <- pts[method %in% names(lab_m)][order(n, match(method, names(lab_m)))]
+bench_tab <- bt[, .(cells = fmt_n(n), method = lab_m[method], minutes = ifelse(status == "ok", sprintf("%.2f", minutes), ""),
+                    GB = ifelse(status == "ok", sprintf("%.1f", gb), ""), status = st_lab(status))]
+fwrite(bt[, .(cells = n, method = lab_m[method], minutes = round(minutes, 3), gb = round(gb, 2), status)], "jackstraw_bench_table.tsv", sep = "\t")
+knitr::kable(bench_tab, align = "rlrrl", caption = "Measured runs, 100 replicates (also in jackstraw_bench_table.tsv). Seurat with fewer than 16 workers was run only at sizes where 16 do not fit.")
+```
+
+```{r bench_fig, fig.width = 180 / 25.4, fig.height = 100 / 25.4, dpi = 200}
+x_breaks <- c(5e3, 1e4, 1e5, 2e5, 5e5, 1e6)
+x_labels <- c("5k", "10k", "100k", "200k", "500k", "1M")
+ser <- c(asap_d20 = "jackstraw.v8.py, 20 PCs", asap_d50 = "jackstraw.v8.py, 50 PCs", seurat = "Seurat, 20 PCs")
+col_s <- c(asap_d20 = pal[["ASAP"]], asap_d50 = pal[["ASAP50"]], seurat = pal[["Seurat"]])
+shp_s <- c(asap_d20 = 16, asap_d50 = 15, seurat = 17)
+meas <- rbind(asap[, .(series = "asap_d20", n, minutes, gb)], asap50[, .(series = "asap_d50", n, minutes, gb)],
+              seu[, .(series = "seurat", n, minutes, gb)])
+extra <- if (have_model) best[n > max(seu$n), .(series = "seurat", n, minutes = hours * 60, gb, w)] else NULL
+join <- if (have_model) rbind(seu[n == max(n), .(series = "seurat", n, minutes, gb, w)], extra) else NULL
+wlab <- rbind(seu[, .(series = "seurat", n, minutes, gb, w)], extra)
+bench_panel <- function(yvar, ylab, breaks, labels, limit, limit_lab, ymax) {
+  d <- copy(meas)[, y := get(yvar)]
+  p <- ggplot(d, aes(n, y, colour = series, shape = series)) +
+    geom_hline(yintercept = limit, linetype = "dashed", colour = "grey40", linewidth = 0.3) +
+    annotate("text", x = 5e3, y = limit * 1.25, label = limit_lab, hjust = 0, vjust = 0, size = 2.3, colour = "grey30") +
+    geom_line(linewidth = 0.5) + geom_point(size = 1.6)
+  if (!is.null(extra) && nrow(extra)) {
+    e <- copy(extra)[, y := get(yvar)]; j <- copy(join)[, y := get(yvar)]
+    p <- p + geom_line(data = j, linetype = "22", linewidth = 0.5) +
+      geom_point(data = e, shape = 2, size = 1.6, stroke = 0.6)
+  }
+  if (yvar == "minutes") p <- p + geom_text(data = copy(wlab)[, y := get(yvar)], aes(label = w), size = 2, vjust = -1, colour = "grey20", show.legend = FALSE)
+  p + scale_x_log10(breaks = x_breaks, labels = x_labels) +
+    scale_y_log10(breaks = breaks, labels = labels) +
+    expand_limits(y = ymax) +
+    scale_colour_manual(values = col_s, labels = ser, name = NULL) +
+    scale_shape_manual(values = shp_s, labels = ser, name = NULL) +
+    labs(x = "Cells (log scale)", y = ylab) +
+    theme_classic(base_size = 8) +
+    theme(legend.margin = margin(0, 0, 0, 0), legend.key.size = unit(3.5, "mm"),
+          panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.25),
+          axis.line = element_line(linewidth = 0.3), axis.ticks = element_line(linewidth = 0.3))
+}
+p_time <- bench_panel("minutes", "Run time (minutes, log scale)", c(0.1, 1, 10, 60, 600, 2880, 14400), c("0.1", "1", "10", "60", "600", "2,880", "14,400"),
+                      LIMIT_H * 60, paste0(LIMIT_H / 24, " days"), LIMIT_H * 60 * 1.6)
+p_ram <- bench_panel("gb", "Peak memory (GB, log scale)", c(0.5, 1, 10, 100, 1000), c("0.5", "1", "10", "100", "1,000"), LIMIT_GB,
+                     paste0(LIMIT_GB, " GB"), LIMIT_GB * 1.6)
+fig_bench <- p_time + p_ram + plot_layout(widths = c(1.35, 1), guides = "collect") + plot_annotation(tag_levels = "a") &
+  theme(legend.position = "bottom", legend.justification = "left", plot.tag = element_text(face = "bold", size = 9))
+ggsave("jackstraw_bench.png", fig_bench, width = 180, height = 100, units = "mm", dpi = 300, bg = "white")
+fig_bench
+```
+
+**Run time (a) and peak memory (b) of JackStraw, 100 replicates.** Filled markers and solid lines: measured.
+Hollow triangles and dashed line: Seurat extrapolated beyond the last size it was run at. Number above a triangle:
+Seurat's workers (measured: 16, or fewer where 16 exceed `r LIMIT_GB` GB; extrapolated: the number that gives the
+shortest run within `r LIMIT_GB` GB, or 1 where even one worker exceeds it). Dashed horizontal lines: ASAP's limits.
+
+```{r phases}
+ph <- asap[, .(cells = fmt_n(n), `read (s)` = read_s, `X'X (s)` = gram_s, `eigenvectors of X'X (s)` = pca_s, `permutations (s)` = shuffle_s,
+               `X'P (s)` = product_s, `100 eigenproblems (s)` = eigen_s, `write (s)` = write_s, `total (s)` = t, `peak GB` = round(gb, 2))]
+knitr::kable(ph, caption = "jackstraw.v8.py, 20 PCs: time per step (wall, 16 workers).")
+ph50 <- merge(asap[, .(n, t20 = t, e20 = eigen_s)], asap50[, .(n, t50 = t, e50 = eigen_s)], by = "n")
+knitr::kable(ph50[, .(cells = fmt_n(n), `20 PCs: total (s)` = t20, `50 PCs: total (s)` = t50, `20 PCs: 100 eigenproblems (s)` = e20,
+                      `50 PCs: 100 eigenproblems (s)` = e50)], caption = "jackstraw.v8.py: 20 against 50 PCs. Only the eigenproblems depend on the number of PCs.")
+sp <- seu[, .(cells = fmt_n(n), workers = w, `read (s)` = read_s, `object (s)` = object_s, `RunPCA, 20 PCs (s)` = pca_s,
+              `JackStraw (s)` = jackstraw_s, `total (s)` = round(t, 1), `peak GB` = round(gb, 1))]
+knitr::kable(sp, caption = "Seurat: time per step.")
+knitr::kable(cmp[, .(cells = fmt_n(n), `Seurat workers` = w, `Seurat (s)` = round(seurat_s, 1), `jackstraw.v8.py (s)` = asap_s, `times faster` = round(speedup),
+                     `Seurat GB` = round(seurat_gb, 1), `jackstraw.v8.py GB` = round(asap_gb, 2))],
+             caption = "Whole runs at the sizes both completed.")
+```
+
+Reading the Loom takes `r round(100 * big$read_s / big$t)`% of the `r fmt_n(big$n)`-cell run of `jackstraw.v8.py`:
+the scaled layer is stored in small compressed chunks that hold all `r fmt_n(b$genes)` genes, so every chunk is
+decoded to reach the `r fmt_n(b$features)` features. The two products over the cells (X'X and X'P) take
+`r round(100 * (big$gram_s + big$product_s) / big$t)`%, the 100 eigenproblems `r round(big$eigen_s, 1)` s.
+
+### Seurat with its defaults
+
+```{r seurat_default}
+dd <- merge(dflt[, .(n, status_d = status, t_d = t, pca_d = pca_s, js_d = jackstraw_s, gb_d = gb)],
+            mc[, .(n, status_b = status, t_b = t, pca_b = pca_s, js_b = jackstraw_s, gb_b = gb)], by = "n")
+knitr::kable(dd[, .(cells = fmt_n(n),
+                    `defaults: RunPCA, 50 PCs (s)` = pca_d, `best case: RunPCA, 20 PCs (s)` = pca_b,
+                    `defaults: JackStraw (s)` = js_d, `best case: JackStraw (s)` = js_b,
+                    `defaults: total (s)` = ifelse(status_d == "ok", t_d, NA), `best case: total (s)` = ifelse(status_b == "ok", t_b, NA),
+                    `defaults: status` = st_lab(status_d), `best case: status` = st_lab(status_b))],
+             caption = "Seurat with 16 workers: defaults (RunPCA with 50 PCs, future as installed) against the best case used in this benchmark.")
+dd_ok <- dd[status_d == "ok" & status_b == "ok"]
+sv <- Filter(function(p) !is.null(p$versions), b$points)
+```
+
+`JackStraw` runs its replicates through `future_lapply`, which first looks for global variables in its arguments.
+With the versions in the image (future `r if (length(sv)) sv[[1]]$versions$future_version else ""`, globals
+`r if (length(sv)) sv[[1]]$versions$globals_version else ""`), the default method converts every atomic argument to
+character (`globals:::findGlobals_dfs_atomic`), so the whole scaled matrix, on one thread, before the first
+replicate starts. `options(future.globals.method = "ordered")` skips it: at `r fmt_n(max(dd_ok$n))` cells
+`JackStraw` then takes `r round(dd_ok[n == max(n)]$js_b)` s instead of `r round(dd_ok[n == max(n)]$js_d)` s. Every
+Seurat number of this notebook outside the table above uses that option and 20 PCs.
+
+### Seurat at larger sizes (measured with fewer workers, then extrapolated)
+
+`r if (nrow(mc_stop)) paste0("With 16 workers Seurat was refused at ", fmt_n(mc_stop$n), " cells: ", mc_stop$note, ".") else ""`
+Each worker holds its own copies of the scaled matrix: fewer workers need less memory and more time.
+`r if (nrow(full[w < 16])) paste0("Seurat was therefore run in full with fewer workers: ", paste(sprintf("%d workers at %s cells (%s, %.0f GB)", full[w < 16]$w, fmt_n(full[w < 16]$n), fmt_min(full[w < 16]$t), full[w < 16]$gb), collapse = "; "), ".") else ""`
+Beyond, what Seurat can do was estimated from probes with one worker (read, `RunPCA`, `JackStraw` with 1 replicate,
+then 2 timed calls of `JackRandom`, the function that runs one replicate) and from the full runs.
+
+```{r extrapolation}
+if (nrow(probe)) {
+  knitr::kable(probe[, .(cells = fmt_n(n), `read (s)` = read_s, `RunPCA, 20 PCs (s)` = pca_s, `JackStraw, 1 replicate (s)` = jackstraw_s,
+                         `one replicate, direct call (s)` = round(direct_s, 1), `100 replicates, one worker (h)` = round((read_s + object_s + pca_s + 100 * direct_s) / 3600, 1),
+                         `peak GB of the R process` = round(gb, 1), `peak GB of the container` = round(gb_container, 1))],
+               caption = "Measured probes: Seurat with one worker. Column 6 = read + RunPCA + 100 x column 5. Seurat's memory with one worker is the peak of the R process (column 7); at the smaller sizes the container peaks higher (column 8) while seurat_jackstraw.R reads the Loom with 16 parallel readers, before Seurat starts.")
+}
+```
+
+```{r model_check}
+if (have_model) {
+  knitr::kable(full[order(n, w), .(cells = fmt_n(n), workers = w, replicates = reps, `one replicate alone (s)` = round(t1, 1),
+                                   `one replicate, workers side by side (s)` = round(round_s, 1), `slow-down` = round(slow, 2),
+                                   `run time: measured (s)` = round(t), `run time: model (s)` = round(model_s),
+                                   `peak GB: measured` = round(gb, 1), `peak GB: model` = round(model_gb, 1),
+                                   `GB per added worker` = round(m_worker, 2))],
+               caption = "Full Seurat runs against the model fitted on them and on the probes.")
+}
+```
+
+`r if (have_model && !is.null(loo)) paste0("Fitted without the run at ", fmt_n(loo$n), " cells, the model predicts ", fmt_min(loo$pred_s), " and ", round(loo$pred_gb), " GB for it (", workers_txt(loo$w), "); measured: ", fmt_min(loo$t), " and ", round(loo$gb), " GB.") else ""`
+
+```{r extrapolation2}
+if (have_model) {
+  ex <- best[, .(cells = fmt_n(n), `best number of workers within 100 GB` = ifelse(fits_gb, as.character(w), "none: 1 worker shown"),
+                 `run time` = fmt_min(hours * 3600), GB = sprintf("%.0f", gb),
+                 `within 100 GB and 2 days` = fifelse(fits, "yes", "no"),
+                 `16 workers: run time` = fmt_min(sapply(n, function(v) tim(v, 16))),
+                 `16 workers: GB` = sprintf("%.0f", sapply(n, function(v) mem(v, 16))),
+                 `replicate time and one-worker memory` = fifelse(n %in% probe$n, "measured (probe)", "extrapolated from the probes"))]
+  knitr::kable(ex, align = "r", caption = "Seurat by the model: the number of workers giving the shortest run within 100 GB, and 16 workers. Run time = read + RunPCA + ceiling(100 / workers) x time of one replicate x slow-down.")
+}
+```
+
+`r if (have_model) paste0("These rows are a model, not runs. Its terms: the time of one replicate grows as cells^", round(t_rep_exp, 2), " over the probes; a replicate is ", round(slow(16), 2), " times slower when 16 run side by side (1 + ", round(slow_a, 3), " per added worker); each added worker needs ", round(coef(m_worker_fit)[1], 2), " GB plus ", round(coef(m_worker_fit)[2] * 1e5, 1), " GB per 100,000 cells. At the sizes probed, the time of one replicate and the memory of one worker are the measured ones, and only the number of replicates (3 measured, 100 needed) and the effect of the workers are modelled. ", if (!is.na(seurat_capacity)) paste0("By this model Seurat's JackStraw fits ASAP's limits up to ", fmt_n(seurat_capacity), " cells (", workers_txt(best[n == seurat_capacity]$w), ", ", fmt_min(best[n == seurat_capacity]$hours * 3600), ", ", round(best[n == seurat_capacity]$gb), " GB)") else "By this model no size fits", if (!is.na(seurat_first_out)) paste0("; at ", fmt_n(seurat_first_out), " cells it needs ", fmt_min(best[n == seurat_first_out]$hours * 3600), " and ", round(best[n == seurat_first_out]$gb), " GB with ", workers_txt(best[n == seurat_first_out]$w), ".") else ".") else "Not enough Seurat runs for a model."`
+`r if (nrow(probe_stop)) paste0("The probe itself failed at ", fmt_n(probe_stop$n), " cells (", probe_stop$note, ").") else ""`
+
+### Capacity
+
+```{r capacity}
+cap <- rbind(
+  data.table(method = "jackstraw.v8.py, 20 PCs", basis = "measured, real project", cells = fmt_n(big$n), time = fmt_min(big$t),
+             memory = sprintf("%.1f GB", big$gb), note = "largest project available; not the limit"),
+  data.table(method = "jackstraw.v8.py, 50 PCs", basis = "measured, real project", cells = fmt_n(big50$n), time = fmt_min(big50$t),
+             memory = sprintf("%.1f GB", big50$gb), note = "largest project available; not the limit"),
+  if (have_cc) data.table(method = "jackstraw.v8.py, 20 PCs", basis = "measured, matrix repeated over the cells, computation only",
+                          cells = fmt_n(cc_top$cells), time = fmt_min(cc_top$seconds), memory = sprintf("%.0f GB", cc_top$peak_gb),
+                          note = paste0("the script accepts up to ", fmt_n(max_cells_single), " cells x ", fmt_n(b$features), " features")),
+  if (nrow(seu)) data.table(method = "Seurat JackStraw, 20 PCs", basis = "measured, real project", cells = fmt_n(max(seu$n)),
+                            time = fmt_min(seu[n == max(n)]$t), memory = sprintf("%.1f GB", seu[n == max(n)]$gb),
+                            note = paste0(workers_txt(seu[n == max(n)]$w), "; larger sizes not run in full")),
+  if (have_model && !is.na(seurat_capacity)) data.table(
+    method = "Seurat JackStraw, 20 PCs", basis = paste0("model; ", best[n == seurat_capacity]$basis), cells = fmt_n(seurat_capacity),
+    time = fmt_min(best[n == seurat_capacity]$hours * 3600), memory = sprintf("%.0f GB", best[n == seurat_capacity]$gb),
+    note = paste0(workers_txt(best[n == seurat_capacity]$w),
+                  if (!is.na(seurat_first_out)) paste0("; does not fit at ", fmt_n(seurat_first_out), " cells") else "")))
+knitr::kable(cap[, .(method, basis, `largest size within 100 GB and 2 days` = cells, `time there` = time, `memory there` = memory, note)],
+             caption = "Largest size each method handled within ASAP's limits on 16 CPUs.")
+```
+
+`r if (have_model) paste0("Seurat's limit is memory. With one worker its R process needs ", round(seurat_gb_per_100k, 1), " GB per 100,000 cells (line fitted on the ", nrow(probe), " probes), which reaches ", LIMIT_GB, " GB at about ", fmt_n(signif(seurat_mem_cells, 2)), " cells; that last figure is an extrapolation beyond the sizes probed.") else ""`
+
+`jackstraw.v8.py` holds the features x cells matrix in memory, in double precision up to `r MATRIX_GB` GB
+(`r fmt_n(max_cells_double)` cells x `r fmt_n(b$features)` features) and in single precision above, up to the same
+size (`r fmt_n(max_cells_single)` cells x `r fmt_n(b$features)` features); a larger matrix is refused with a
+message. No project that large was available, so the two regimes were checked in two ways.
+
+```{r single_precision}
+if (have_sp) {
+  sp_tab <- data.table(
+    `matrix held in` = c("double precision (one BLAS call per product)", "single precision (products by blocks of cells, summed in double precision)"),
+    `X'X (s)` = c(spj$float64_timings$gram_s, spj$float32_timings$gram_s),
+    `permutations (s)` = c(spj$float64_timings$shuffle_s, spj$float32_timings$shuffle_s),
+    `X'P (s)` = c(spj$float64_timings$product_s, spj$float32_timings$product_s),
+    `all steps after reading (s)` = c(spj$float64_s, spj$float32_s),
+    `PCs with p < 0.05` = c(sig_txt(spj$significant_float64), sig_txt(spj$significant_float32)))
+  knitr::kable(sp_tab, caption = paste0("jackstraw.v8.py on the ", fmt_n(spj$n_cells), "-cell project with the matrix held in double or in single precision, same seed (single_precision_check.py)."))
+}
+```
+
+`r if (have_sp) paste0("On the ", fmt_n(spj$n_cells), "-cell project, holding the matrix in single precision changes the loadings by at most ", formatC(spj$loadings_max_abs_diff, format = "e", digits = 0), ", the null loadings by at most ", formatC(spj$fake_max_abs_diff, format = "e", digits = 0), ", and ", sum(spj$pc_pvalues_float64 != spj$pc_pvalues_float32), " of the ", length(spj$pc_pvalues_float64), " PC p-values (", sprintf("%.2f%%", 100 * (1 - spj$empirical_p_identical)), " of the empirical p-values of the features).") else ""`
+
+```{r capacity_check}
+if (have_cc) {
+  knitr::kable(cc[, .(cells = fmt_n(cells), `matrix held in` = paste(precision, "precision"), `matrix (GB)` = matrix_gb, `X'X (s)` = gram_s,
+                      `permutations (s)` = shuffle_s, `X'P (s)` = product_s, `100 eigenproblems (s)` = eigen_s,
+                      `all steps after reading (min)` = round(seconds / 60, 1), `peak memory of the process so far (GB)` = peak_gb)],
+               caption = paste0("jackstraw.v8.py on the matrix of the ", fmt_n(ccj$base_cells), "-cell project repeated over the cells (capacity_check.py): the computation only, without reading. The peak includes the single-precision copy of that matrix (", round(b$features * ccj$base_cells * 4 / 1024^3, 1), " GB) the repeated one is built from."))
+}
+```
+
+`r if (have_cc) paste0("On that matrix repeated over the cells, the computation takes ", paste(sprintf("%s and %.0f GB at %s cells (%s precision)", fmt_min(cc$seconds), cc$peak_gb, fmt_n(cc$cells), cc$precision), collapse = ", "), ". Reading that many cells from a Loom would add about ", paste(fmt_min(cc$copies * cc$read_one), collapse = " and "), " (", round(cc$read_one[1]), " s per ", fmt_n(ccj$base_cells), " cells here). The time grows faster than the cells above about ", fmt_n(signif(small_batch_from, 2)), " cells: the permuted rows of a batch of replicates are capped at ", ccj$shuffle_ram_bytes / 1024^3, " GB, so a batch then holds fewer replicates than there are workers, fewer permutations run side by side, and in single precision the matrix is converted to double precision once per batch.") else ""`
+A real project above `r fmt_n(big$n)` cells was not run.
+
+## 6. Not done, not checked
+
+- One run per method and size; run-to-run variation of the timings was not measured. The server was shared with
+  other benchmarks during the runs.
+- Seurat above `r if (nrow(seu)) fmt_n(max(seu$n)) else ""` cells is a model (`r if (have_model) nrow(full) else 0` full runs,
+  `r nrow(probe)` probes of 3 replicates), not a measurement of 100 replicates.
+- Above `r fmt_n(big$n)` cells only the computation was measured, on a repeated matrix: not the reading, and the
+  statistics there are those of repeated cells. `jackstraw.v8.py` has no out-of-core mode: a matrix of the PCA
+  features above `r MATRIX_GB` GB in single precision is refused with a message.
+- Feature sets other than the `r fmt_n(b$features)` HVG were not benchmarked. Above 256 features each replicate's eigenproblem is
+  solved by ARPACK (checked against a full SVD up to `r max(exact$n_features)` features and against Seurat at `r fmt_n(b$features)`); the dense solver
+  takes over if ARPACK does not converge, a path exercised only by the unit tests on small matrices.
+- The real-data control is PBMC 3k only. SCTransform residuals (which Seurat's JackStraw refuses) were not tried.
+- asap_web has no JackStraw step yet: the command line and outputs follow the v8 conventions, but nothing was
+  registered or run through the web application.

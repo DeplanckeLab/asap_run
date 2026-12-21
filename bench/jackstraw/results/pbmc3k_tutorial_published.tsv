@@ -1,0 +1,19 @@
+# JackStraw p-values per PC of Seurat's PBMC 3k tutorial, read from the legend of its JackStrawPlot (dims = 1:15):
+# https://satijalab.org/seurat/archive/v4.3/pbmc3k_tutorial_files/figure-html/jsplots-1.png (downloaded 21 Dec 2026).
+# The tutorial text: "there is a sharp drop-off in significance after the first 10-12 PCs".
+pc	published_p
+1	9.12e-161
+2	1.47e-114
+3	1.98e-33
+4	9.49e-58
+5	5.05e-56
+6	2.76e-55
+7	9.76e-23
+8	1.48e-11
+9	5.22e-12
+10	6.33e-08
+11	3.75e-08
+12	0.000172
+13	0.00438
+14	0.133
+15	0.479
