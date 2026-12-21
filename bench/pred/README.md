@@ -15,6 +15,10 @@ models, so methods have a prediction before real runs exist.
 - `launch.sh`: builds the image (below), then runs every size in the background, smallest first:
   `nohup bench/pred/launch.sh > $ASAP_BENCH_DIR/logs/bench.log 2>&1 &` (rerun the same line to resume).
 - `status.py`: prints the table.
+- `bench_scalability.Rmd`: which methods scale, from `pred_benchmarks.json` (`$ASAP_BENCH_DIR`). Renders
+  `bench_scalability.html`, the run-time and peak-memory curves per step (`bench_time.png`, `bench_ram.png`, 180 mm,
+  colour-blind safe) and `bench_scalability_table.tsv` (per method: prod row, largest size measured, time and RAM
+  there, verdict). `Rscript -e 'rmarkdown::render("bench_scalability.Rmd")'` in this folder.
 
 Image: `launch.sh` builds `asap_run:bench-v8.13` (local tag only) from `git archive a916393` (the commit of v8.13) in
 `$ASAP_BENCH_DIR/src_a916393`, not from the working tree, and stops if the image's scripts differ from it. The

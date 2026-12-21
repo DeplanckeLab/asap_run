@@ -1,0 +1,212 @@
+---
+title: "ASAP single-cell methods: run time and memory from 5,000 to 1,000,000 cells"
+date: "`r format(Sys.Date())`"
+output:
+  html_document:
+    toc: false
+params:
+  bench: !r file.path(Sys.getenv("ASAP_BENCH_DIR", "/data/gardeux/asap_bench"), "pred_benchmarks.json")
+  bench_old: !r file.path(Sys.getenv("ASAP_BENCH_DIR", "/data/gardeux/asap_bench"), "pred_benchmarks_v8.12_snapshot.json")
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+suppressMessages({
+  library(jsonlite); library(data.table); library(ggplot2); library(ggrepel); library(patchwork)
+  library(colorspace); library(farver)
+})
+```
+
+Benchmark: synthetic counts, 30,000 genes, 16 CPUs, one run per method and size, images asap_run v8.11 to v8.13
+(`run_bench.py`, this folder). Prod method rows: the public std_methods page of 21 Dec 2026. "From Jan": rows that
+the January 2027 run of `rake asap:large_dataset_ok_v8_flags` flags (until then the flag sat on an obsolete twin).
+A method "runs at 1M cells" when it finished at 1,000,000 cells under ASAP's limits (100 GB of RAM, 2 days).
+
+```{r data}
+b <- fromJSON(params$bench)
+pts <- as.data.table(b$points)
+if ("variant" %in% names(pts)) pts <- pts[is.na(variant)]
+pts[, key := paste(step, method, sep = "/")]
+
+old <- as.data.table(fromJSON(params$bench_old)$points)[step == "pca_sc" & method == "pca" & status == "ok"]
+
+# Benchmark method -> prod row (id, label), toolkit, facet and short label on the plot.
+# prod_sc: offered to single-cell projects on prod (method project_types empty or containing "sc").
+# flag: large_dataset_ok on the live prod row after the January 2027 deploy (rake asap:large_dataset_ok_v8_flags).
+map <- fread(text = "
+key|prod_id|prod_label|toolkit|facet|short|prod_sc|flag
+cell_filtering/filter_cols|319|QC plots|ASAP or other|Other steps|Cell filtering QC|yes|yes
+normalization/seurat|343|LogNormalize [Seurat]|Seurat|Normalization|LogNormalize|yes|yes (from Jan)
+normalization/seurat_rc|356|RC [Seurat]|Seurat|Normalization|RC|yes|yes
+normalization/seurat_clr|357|CLR [Seurat]|Seurat|Normalization|CLR|yes|yes
+normalization/seurat_sct|358|SCTransform [Seurat]|Seurat|Normalization|SCTransform|yes|yes
+normalization/scanpy|359|normalize_total + log1p [Scanpy]|Scanpy|Normalization|log1p|yes|yes
+hvg/vst|344|vst [Seurat]|Seurat|HVG|vst|yes|yes
+hvg/dispersion|345|Dispersion [Seurat]|Seurat|HVG|Dispersion|yes|yes
+hvg/mvp|346|Mean var. plot [Seurat]|Seurat|HVG|Mean var. plot|yes|yes
+hvg/hvg_seurat|381|Seurat [Scanpy]|Scanpy|HVG|Seurat flavour|yes|yes
+hvg/hvg_seurat_v3|382|Seurat v3 [Scanpy]|Scanpy|HVG|Seurat v3 flavour|yes|yes
+hvg/hvg_cell_ranger|383|Cell Ranger [Scanpy]|Scanpy|HVG|Cell Ranger flavour|yes|yes
+scaling/scanpy|360|Scanpy|Scanpy|Scaling|Scanpy|yes|yes
+scaling/seurat|347|Seurat|Seurat|Scaling|Seurat|yes|yes
+pca_sc/pca|384|PCA [Scanpy]|Scanpy|PCA|Scanpy (v8.13)|yes|yes
+pca_sc/seurat|352|RunPCA [Seurat]|Seurat|PCA|RunPCA|yes|yes
+clustering/scanpy_leiden|374|Leiden [Scanpy]|Scanpy|Clustering|Leiden|yes|yes
+clustering/scanpy_louvain|375|Louvain [Scanpy]|Scanpy|Clustering|Louvain|yes|yes
+clustering/seurat_leiden|373|Leiden [Seurat]|Seurat|Clustering|Leiden|yes|yes
+clustering/seurat_louvain|350|Louvain [Seurat]|Seurat|Clustering|Louvain|yes|yes
+clustering/seurat_louvain_mlr|371|Louvain MLR [Seurat]|Seurat|Clustering|Louvain MLR|yes|yes
+clustering/seurat_slm|369|SLM [Seurat]|Seurat|Clustering|SLM|yes|yes (from Jan)
+tsne/scanpy|366|t-SNE [Scanpy]|Scanpy|t-SNE|Scanpy|yes|yes
+tsne/seurat|348|t-SNE [Seurat]|Seurat|t-SNE|Seurat|yes|yes
+umap/scanpy|367|UMAP [Scanpy]|Scanpy|UMAP|Scanpy|yes|yes
+umap/seurat|349|UMAP [Seurat]|Seurat|UMAP|Seurat|yes|yes
+de/t_test|327|t-test [Scanpy]|Scanpy|Differential expression|t-test|yes|yes
+de/t_test_overestim_var|355|t-test (w/ overestimated variance) [Scanpy]|Scanpy|Differential expression|t-test, overest. var.|yes|yes
+de/wilcoxon|354|Wilcoxon [Scanpy]|Scanpy|Differential expression|Wilcoxon|yes|yes
+de/t_test_approx|386|Approximate t-test (Welch)|ASAP or other|Differential expression|Approx. Welch t-test|yes|yes
+de/deseq2|304|DESeq2|ASAP or other|Differential expression|DESeq2 (bulk only)|bulk only|no (closed)
+markers/asap_markers|341|ASAP markers|ASAP or other|Other steps|Find markers|yes|yes (step)
+module_score/seurat|338|ModuleScore [Seurat]|Seurat|Other steps|ModuleScore|yes|yes (step)
+heatmap/heatmap|294|Heatmap|ASAP or other|Other steps|Heatmap|yes|yes (step)
+export_h5ad/loom_to_h5ad|385|Loom to H5AD|ASAP or other|Other steps|Export H5AD|yes|not gated
+doublet_calling/scrublet|380|Scrublet|ASAP or other|Doublet calling|Scrublet|yes|yes
+doublet_calling/doublet_finder|379|DoubletFinder|ASAP or other|Doublet calling|DoubletFinder|yes|yes
+integration/harmony|NA|Harmony|Seurat|Not offered on prod|Harmony|not on prod|
+integration/uncorrected|NA|Uncorrected|Seurat|Not offered on prod|Uncorrected|not on prod|
+integration/cca|NA|CCA|Seurat|Not offered on prod|CCA|not on prod|
+integration/rpca|NA|RPCA|Seurat|Not offered on prod|RPCA|not on prod|
+gene_filtering/filter_rows_basic|NA|FilterRows (filter.v8.py)|ASAP or other|Not offered on prod|Gene filtering|not on prod|
+gene_filtering/filter_rows_cpm|NA|FilterRows CPM (filter.v8.py)|ASAP or other|Not offered on prod|Gene filtering, CPM|not on prod|
+", sep = "|", colClasses = list(character = c("prod_id", "flag")))
+stopifnot(setequal(map$key, unique(pts$key)))
+pts <- merge(pts, map, by = "key")
+pts[, `:=`(minutes = t / 60, ram_gb = m_kb / 1024^2)]
+
+facet_levels <- c("Normalization", "HVG", "Scaling", "PCA", "Clustering", "t-SNE", "UMAP",
+                  "Differential expression", "Doublet calling", "Other steps", "Not offered on prod")
+pts[, facet := factor(facet, facet_levels)]
+toolkits <- c("Scanpy", "Seurat", "ASAP or other")
+pts[, toolkit := factor(toolkit, toolkits)]
+```
+
+## Which methods scale
+
+```{r classify}
+sizes <- sort(unique(pts$nber_cols))
+summ <- pts[, {
+  ok <- .SD[status == "ok"][order(nber_cols)]
+  bad <- .SD[status != "ok"][order(nber_cols)]
+  big <- ok[.N]
+  list(prod_id = prod_id[1], prod_label = prod_label[1], step = facet[1], prod_sc = prod_sc[1], flag = flag[1],
+       largest_ok = big$nber_cols, minutes_at_largest = round(big$minutes, 1), ram_gb_at_largest = round(big$ram_gb, 1),
+       first_stop = if (nrow(bad)) bad$nber_cols[1] else NA_integer_,
+       stop_kind = if (nrow(bad)) bad$status[1] else NA_character_,
+       stop_note = if (nrow(bad)) substr(bad$note[1], 1, 140) else NA_character_)
+}, by = key]
+summ[, verdict := fifelse(largest_ok == max(sizes) & ram_gb_at_largest < 100, "runs at 1M cells",
+                  fifelse(stop_kind %chin% "failed", "conditional", "closed from 100k cells"))]
+setorder(summ, step, -largest_ok, minutes_at_largest)
+fwrite(summ, "bench_scalability_table.tsv", sep = "\t")
+knitr::kable(summ[, .(step, prod_id, prod_label, prod_sc, flag, largest_ok, minutes_at_largest, ram_gb_at_largest,
+                      verdict, first_stop, stop_kind)])
+cat("\nCounts by verdict, single-cell methods on prod:\n")
+print(summ[prod_sc == "yes", .N, by = verdict])
+```
+
+```{r colours}
+# Colour = toolkit, also encoded by marker shape. Okabe-Ito subset, checked under CVD simulations (CIEDE2000).
+pal <- c("Scanpy" = "#56B4E9", "Seurat" = "#E69F00", "ASAP or other" = "#000000")
+shp <- c("Scanpy" = 16, "Seurat" = 17, "ASAP or other" = 15)
+min_de <- min(sapply(list(identity, deutan, protan, tritan), function(f) {
+  cc <- decode_colour(f(unname(pal))); d <- compare_colour(cc, cc, "rgb", method = "cie2000"); min(d[upper.tri(d)])
+}))
+cat(sprintf("Smallest CIEDE2000 distance between toolkit colours under normal, deutan, protan, tritan vision: %.1f\n", min_de))
+stopifnot(min_de >= 12)
+```
+
+```{r plotfun}
+x_breaks <- c(5e3, 1e4, 1e5, 1e6)
+x_labels <- c("5k", "10k", "100k", "1M")
+
+bench_plot <- function(yvar, ylab, y_breaks, y_labels, hline = NULL, hline_label = NULL) {
+  d <- copy(pts)[, y := get(yvar)]
+  ok <- d[status == "ok"]
+  # Where a method stops: an x at the first refused or failed size, drawn at the level of its last measured point.
+  last_ok <- ok[order(nber_cols), .SD[.N], by = key]
+  stops <- d[status != "ok", .SD[which.min(nber_cols)], by = key][, .(key, stop_cols = nber_cols)]
+  stops <- merge(last_ok, stops, by = "key")
+  lab <- merge(last_ok, stops[, .(key, stop_cols)], by = "key", all.x = TRUE)
+  lab[, lab_x := fifelse(is.na(stop_cols), nber_cols, stop_cols)]
+  old_d <- if (yvar == "minutes") old[, .(nber_cols, y = t / 60)] else old[, .(nber_cols, y = m_kb / 1024^2)]
+  old_d[, facet := factor("PCA", facet_levels)]
+
+  p <- ggplot(ok, aes(nber_cols, y, group = key, colour = toolkit, shape = toolkit)) +
+    geom_vline(xintercept = 1e5, linetype = "dotted", colour = "grey55", linewidth = 0.3) +
+    geom_line(data = old_d, aes(nber_cols, y), inherit.aes = FALSE, colour = "grey60", linetype = "dashed",
+              linewidth = 0.4) +
+    geom_line(linewidth = 0.45) +
+    geom_point(size = 1.1) +
+    geom_segment(data = stops, aes(x = nber_cols, xend = stop_cols, y = y, yend = y), linetype = "dotted",
+                 linewidth = 0.4, show.legend = FALSE) +
+    geom_point(data = stops, aes(stop_cols, y), shape = 4, size = 2, stroke = 0.7, show.legend = FALSE) +
+    geom_text_repel(data = lab, aes(lab_x, y, label = short), size = 1.95, hjust = 0, direction = "y",
+                    nudge_x = 0.12, xlim = c(log10(1.25e6), NA), min.segment.length = 0.1, segment.size = 0.2,
+                    segment.colour = "grey60", box.padding = 0.08, point.padding = 0.05, max.overlaps = Inf,
+                    show.legend = FALSE, seed = 1) +
+    scale_x_log10(breaks = x_breaks, labels = x_labels, expand = expansion(mult = c(0.04, 0.95))) +
+    scale_y_log10(breaks = y_breaks, labels = y_labels) +
+    scale_colour_manual(values = pal, name = NULL, drop = FALSE) +
+    scale_shape_manual(values = shp, name = NULL, drop = FALSE) +
+    facet_wrap(~facet, ncol = 3, drop = FALSE) +
+    coord_cartesian(clip = "off") +
+    labs(x = "Cells (log scale)", y = ylab) +
+    theme_classic(base_size = 7) +
+    theme(strip.background = element_blank(), strip.text = element_text(face = "bold", hjust = 0, size = 7),
+          axis.line = element_line(linewidth = 0.3), axis.ticks = element_line(linewidth = 0.3),
+          panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.25),
+          legend.position = "inside", legend.position.inside = c(0.84, 0.13),
+          legend.key.size = unit(3, "mm"), legend.text = element_text(size = 6.5))
+  if (!is.null(hline)) {
+    p <- p + geom_hline(yintercept = hline, linetype = "dashed", colour = "grey40", linewidth = 0.3) +
+      geom_text(data = data.frame(facet = factor(facet_levels[1], facet_levels)), aes(x = 5e3, y = hline * 1.25),
+                label = hline_label, hjust = 0, vjust = 0, size = 1.95, colour = "grey30", inherit.aes = FALSE)
+  }
+  p
+}
+
+# Legend keys for the line types and the x, drawn in the empty twelfth slot.
+key_note <- function(y_note) {
+  ggplot() +
+    annotate("segment", x = 0, xend = 0.12, y = 3, yend = 3, linetype = "dashed", colour = "grey60", linewidth = 0.4) +
+    annotate("text", x = 0.16, y = 3, label = "PCA [Scanpy] before v8.13", hjust = 0, size = 2.2) +
+    annotate("point", x = 0.06, y = 2, shape = 4, size = 2, stroke = 0.7) +
+    annotate("text", x = 0.16, y = 2, label = "refused or failed from this size", hjust = 0, size = 2.2) +
+    annotate("segment", x = 0.06, xend = 0.06, y = 0.75, yend = 1.25, linetype = "dotted", colour = "grey55",
+             linewidth = 0.3) +
+    annotate("text", x = 0.16, y = 1, label = "100k cells: size gate", hjust = 0, size = 2.2) +
+    xlim(0, 1) + ylim(0.5, 3.5) + theme_void()
+}
+```
+
+## Run time
+
+```{r fig_time, fig.width = 180 / 25.4, fig.height = 190 / 25.4, dpi = 200}
+p_time <- bench_plot("minutes", "Run time (minutes, log scale)", c(0.1, 1, 10, 60), c("0.1", "1", "10", "60")) +
+  inset_element(key_note(), left = 0.67, bottom = 0.005, right = 1, top = 0.11, align_to = "full")
+ggsave("bench_time.png", p_time, width = 180, height = 190, units = "mm", dpi = 300, bg = "white")
+p_time
+```
+
+## Peak memory
+
+```{r fig_ram, fig.width = 180 / 25.4, fig.height = 190 / 25.4, dpi = 200}
+p_ram <- bench_plot("ram_gb", "Peak memory (GB, log scale)", c(1, 10, 100), c("1", "10", "100"),
+                    hline = 100, hline_label = "100 GB limit") +
+  inset_element(key_note(), left = 0.67, bottom = 0.005, right = 1, top = 0.11, align_to = "full")
+ggsave("bench_ram.png", p_ram, width = 180, height = 190, units = "mm", dpi = 300, bg = "white")
+p_ram
+```
+
+Peak memory is the run's maximum resident set; for Scrublet it is the sum of its forked workers, which share pages,
+so it overstates the real use.
