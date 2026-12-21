@@ -41,8 +41,8 @@ OLD_IMAGE = "asap_run:bench-v8.11"
 IMAGE_NOTES = {"asap_run:bench-v8.11": "asap_run:bench-v8.11 (Dockerfile.v8.11 at asap_run fa9ee04, built locally)",
                "asap_run:bench-v8.12": "asap_run:bench-v8.12 (Dockerfile.v8.12 at asap_run 1ebec5f, built locally; "
                                        "scripts as in the deployed fabdavid/asap_run:v8.12)",
-               "asap_run:bench-v8.13": "asap_run:bench-v8.13 (Dockerfile.v8.13 at asap_run 5e475e0, built locally; "
-                                       "pca.v8.py reads small chunks on 2 threads)"}
+               "asap_run:bench-v8.13": "asap_run:bench-v8.13 (Dockerfile.v8.13 at asap_run a916393, built locally from its "
+                                       "pre-rebase twin 5e475e0, same pca.v8.py: reads small chunks on 2 threads)"}
 CPUS = 16
 GENES = 30000
 TIMEOUT_S = 6 * 3600

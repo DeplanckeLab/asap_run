@@ -7,10 +7,10 @@
 set -u
 BENCH=${ASAP_BENCH_DIR:-/data/gardeux/asap_bench}
 # Images of the records: bench-v8.11 (fa9ee04) for most methods at 5k-500k, bench-v8.12 (1ebec5f, threaded filter)
-# for the filters and 800k-1M, bench-v8.13 (5e475e0, PCA reads small chunks on 2 threads) for PCA [Scanpy]. Their
+# for the filters and 800k-1M, bench-v8.13 (a916393, PCA reads small chunks on 2 threads) for PCA [Scanpy]. Their
 # scripts differ otherwise only in the Loom locking.
 IMAGE=${BENCH_IMAGE:-asap_run:bench-v8.13}
-COMMIT=${BENCH_COMMIT:-5e475e0}
+COMMIT=${BENCH_COMMIT:-a916393}
 DOCKERFILE=${BENCH_DOCKERFILE:-Dockerfile.v8.13}
 # Methods whose script changed since the image of their records: measured again with $IMAGE (records keep the image
 # they were measured with, "image" in bench.json).

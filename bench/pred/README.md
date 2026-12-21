@@ -16,12 +16,13 @@ models, so methods have a prediction before real runs exist.
   `nohup bench/pred/launch.sh > $ASAP_BENCH_DIR/logs/bench.log 2>&1 &` (rerun the same line to resume).
 - `status.py`: prints the table.
 
-Image: `launch.sh` builds `asap_run:bench-v8.13` (local tag only) from `git archive 5e475e0` (the commit of v8.13) in
-`$ASAP_BENCH_DIR/src_5e475e0`, not from the working tree, and stops if the image's scripts differ from it. The
+Image: `launch.sh` builds `asap_run:bench-v8.13` (local tag only) from `git archive a916393` (the commit of v8.13) in
+`$ASAP_BENCH_DIR/src_a916393`, not from the working tree, and stops if the image's scripts differ from it. The
 records of December 2026 come from three images: bench-v8.11 (fa9ee04) for most methods up to 500,000 cells,
 bench-v8.12 (1ebec5f: filter.v8.py copies on 16 threads) for the filters and 800,000-1,000,000 cells, bench-v8.13
-(5e475e0: pca.v8.py reads small chunks on 2 threads) for PCA [Scanpy]; otherwise these scripts differ only in the Loom
-locking. When a script changes, build the new commit and pass its methods in `BENCH_RERUN`.
+(a916393, measured as 5e475e0 before a rebase, same pca.v8.py: reads small chunks on 2 threads) for PCA
+[Scanpy]; otherwise these scripts differ only in the Loom locking. When a script changes, build the new commit and
+pass its methods in `BENCH_RERUN`.
 How asap_web finds the points of a method (lib/pred_benchmarks.rb): by step and method name or `aliases` (e.g.
 `seurat_log`, the LogNormalize [Seurat] row of dev and production), or by `match`, conditions on the method's command
 (`program`, `filter_mode` / `mode` = the -T option), for methods whose name the harness cannot know (cell filtering is
