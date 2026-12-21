@@ -30,8 +30,8 @@ import pandas as pd # For matrix computation
 ## Constants
 AVAILABLE_METHODS: Final[list] = [
     "wilcoxon",             # Wilcoxon rank-sum test           (scanpy)
-    "t_test",               # Student's t-test, pooled var     (scanpy)
-    "t_test_overestim_var", # Student's t-test, per-gene var   (scanpy)
+    "t_test",               # Welch's t-test (unequal variances; scanpy 't-test')
+    "t_test_overestim_var", # Welch's t-test, rest variance over the group size (scanpy 't-test_overestim_var')
     "deseq2",               # Negative-binomial GLM            (pydeseq2, counts only)
 ]
 METHOD_NAME_MAP: Final[dict[str, str]] = {
