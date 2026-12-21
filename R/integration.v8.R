@@ -22,21 +22,28 @@
 # directory) and hold only the log-normalized variable genes in RAM, so they scale to about a million cells (harmony on
 # synthetic data, 30,000 genes: 2 x 100k cells in 18 min and 4 GB, against 59 min and 37 GB with the whole matrix in RAM;
 # 1.07 million cells in 79 min and 12 GB, half of it writing the output matrix). The result is the same (same matrix and
-# variable genes; PCs equal up to sign, harmony components correlated at 0.99 or more). cca and rpca need every cell in memory (CCA compares
-# every cell of one batch with every cell of the other) and stop above IN_MEMORY_MAX_CELLS cells.
+# variable genes; PCs equal up to sign, harmony components correlated at 0.99 or more). Exact cca and rpca need every cell
+# in memory and their anchor search is single-threaded (CCA compares every cell of one batch with every cell of the
+# other): up to ANCHOR_EXACT_MAX_CELLS cells they run exactly; above, on a sketch (Seurat v5: SketchData by leverage score,
+# SKETCH_CELLS_PER_BATCH cells per batch, IntegrateLayers on the sketch, ProjectIntegration of every cell; Hao et al.
+# 2024, Nat Biotechnol 42:293), with the counts on disk. scvi keeps the counts on disk as harmony, exports the raw counts
+# of the variable genes and trains scVI in integration_scvi.v8.py (its own Python environment in the image).
 #
 # The output LOOM is meant to be re-parsed by parse.v8.py, which recomputes all
 # heavy statistics and transfers the metadata we wrote. This script does NOT
 # compute those stats.
 #
 # Required packages: hdf5r, optparse, jsonlite, Matrix, Seurat
-#   + BPCells (harmony, uncorrected) + harmony (for --method harmony)
-# Seurat v5 IntegrateLayers is used for --method cca / rpca.
+#   + BPCells (harmony, uncorrected, scvi, sketched cca / rpca) + harmony (for --method harmony)
+# Seurat v5 IntegrateLayers is used for --method cca / rpca; integration_scvi.v8.py (next to this script) for scvi.
 
 ## ── Phase 0: HELP ─────────────────────────────────────────────────────────────
 
 local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE) # loom_lock.R first: it turns the HDF5 lock off before hdf5r loads
   source(file.path(if (length(f)) dirname(sub("^--file=", "", f[1])) else "/srv", "loom_lock.R")) })
+# Folder of this script (/srv in the image, or a mounted copy): integration_scvi.v8.py sits next to it.
+script_dir <- local({ f <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  if (length(f)) dirname(normalizePath(sub("^--file=", "", f[1]))) else "/srv" })
 
 HELP_TEXT <- "
 Integration Script (single-cell) — Seurat backend
@@ -58,10 +65,12 @@ Options:
                         cca         : Seurat v5 CCAIntegration (via IntegrateLayers)
                         rpca        : Seurat v5 RPCAIntegration (via IntegrateLayers)
                         uncorrected : naive concatenation (no batch correction)
+                        scvi        : scVI latent space (scvi-tools, CPU; integration_scvi.v8.py)
+                      cca / rpca above ANCHOR_EXACT_MAX_CELLS cells run on a sketch of the cells (see Memory above).
   --n_pcs             Number of principal components.                       [default: 50]
-                        Used by: harmony, cca, rpca. Ignored for 'uncorrected'.
+                        Used by: harmony, cca, rpca, scvi (its PCA). Ignored for 'uncorrected'.
   --n_top_genes       Number of highly variable genes.                      [default: 2000]
-                        Used by: harmony, cca, rpca. Ignored for 'uncorrected'.
+                        Used by: harmony, cca, rpca, scvi. Ignored for 'uncorrected'.
   --seed              Random seed.                                          [default: 42]
   --convergence_plot  Path for the Harmony convergence PNG (harmony only).  [optional]
 
@@ -95,11 +104,17 @@ OUTPUT_JSON_NAME <- "output.json"
 LOOM_CHUNK_GENES <- 1024L
 LOOM_CHUNK_CELLS <- 1024L
 LOOM_GZIP_LEVEL  <- 4L
-VALID_METHODS    <- c("harmony", "cca", "rpca", "uncorrected")
-# harmony and uncorrected keep the merged counts on disk (BPCells); cca and rpca need them in RAM.
-ON_DISK_METHODS  <- c("harmony", "uncorrected")
-# cca / rpca above this many cells: refused (RAM; CCA builds a dense cells x cells matrix between batches).
-IN_MEMORY_MAX_CELLS <- 200000L
+VALID_METHODS    <- c("harmony", "cca", "rpca", "uncorrected", "scvi")
+# harmony, uncorrected and scvi keep the merged counts on disk (BPCells); exact cca and rpca need them in RAM.
+ON_DISK_METHODS  <- c("harmony", "uncorrected", "scvi")
+# cca / rpca above this many cells: sketch-based (counts on disk), SKETCH_CELLS_PER_BATCH cells per batch. At 50,000
+# cells (2 batches, 16 CPUs) exact CCA took 57 min / 12.7 GB and exact RPCA 12.5 min / 11.3 GB; the sketch 9 min /
+# 2.9 GB and 8 min / 3.1 GB, with the same cell-type separation and as good or better batch mixing.
+ANCHOR_EXACT_MAX_CELLS <- local({ v <- suppressWarnings(as.integer(Sys.getenv("ASAP_ANCHOR_EXACT_MAX_CELLS", "")))
+  if (is.na(v) || v < 1L) 50000L else v })   # env override for tests and benchmarks
+SKETCH_CELLS_PER_BATCH <- 5000L
+# scVI latent dimensions (scvi-tools atlas integration setting)
+SCVI_N_LATENT <- 30L
 # Cells read per block from an input Loom, and blocks written per temporary BPCells part.
 READ_BLOCK_CELLS     <- 2048L
 BLOCKS_PER_BP_PART   <- 8L
@@ -159,7 +174,7 @@ option_list <- list(
   make_option("--batch_paths",      type = "character", default = NULL, help = "Comma-separated /col_attrs/<batch> paths or 'null'. [optional]"),
   make_option("--output_path",      type = "character", default = NULL, help = "Output LOOM file path. [required]"),
   make_option(c("-o", "--output_dir"), type = "character", default = NULL, help = "Output folder for output.json. [optional]"),
-  make_option("--method",           type = "character", default = NULL, help = "harmony | cca | rpca | uncorrected. [required]"),
+  make_option("--method",           type = "character", default = NULL, help = "harmony | cca | rpca | uncorrected | scvi. [required]"),
   make_option("--n_pcs",            type = "integer",   default = 50L,  help = "Number of PCs. [default: 50]"),
   make_option("--n_top_genes",      type = "integer",   default = 2000L,help = "Number of HVGs. [default: 2000]"),
   make_option("--seed",             type = "integer",   default = 42L,  help = "Random seed. [default: 42]"),
@@ -213,7 +228,7 @@ seurat_version <- tryCatch(as.character(packageVersion("Seurat")), error = funct
 options(future.globals.maxSize = 16 * 1024^3)   # 16 GiB
 use_on_disk <- args$method %in% ON_DISK_METHODS
 if (use_on_disk) {
-  if (!requireNamespace("BPCells", quietly = TRUE)) ErrorJSON("BPCells not installed (needed by --method harmony / uncorrected).")
+  if (!requireNamespace("BPCells", quietly = TRUE)) ErrorJSON("BPCells not installed (needed by --method harmony / uncorrected / scvi).")
   suppressPackageStartupMessages(library(BPCells))
 }
 if (args$method == "harmony") {
@@ -420,11 +435,13 @@ for (h in headers) {
 if (length(common) == 0) ErrorJSON("No common Ensembl gene IDs across input LOOM files.")
 n_genes <- length(common)
 n_cells <- sum(vapply(headers, function(h) h$n_cells, integer(1)))
-if (!use_on_disk && n_cells > IN_MEMORY_MAX_CELLS)
-  ErrorJSON(paste0(toupper(args$method), " integration is limited to ", format(IN_MEMORY_MAX_CELLS, big.mark = ","),
-                   " cells and the selected projects have ", format(n_cells, big.mark = ","), ": it holds every cell in ",
-                   "memory, and CCA compares every cell of one batch with every cell of the other. Use Harmony, which ",
-                   "handles about a million cells, or integrate fewer cells, for example by filtering the projects first."))
+# cca / rpca above ANCHOR_EXACT_MAX_CELLS: sketch-based, counts on disk
+use_sketch <- args$method %in% c("cca", "rpca") && n_cells > ANCHOR_EXACT_MAX_CELLS
+if (use_sketch) {
+  if (!requireNamespace("BPCells", quietly = TRUE)) ErrorJSON("BPCells not installed (needed by sketched --method cca / rpca).")
+  suppressPackageStartupMessages(library(BPCells))
+  use_on_disk <- TRUE
+}
 common_unknown   <- startsWith(common, "U:")
 common_accession <- ifelse(common_unknown, "__unknown", substring(common, 3L))
 
@@ -579,26 +596,74 @@ capped_npcs <- function(obj) {
   n
 }
 
-invisible(if (args$method == "uncorrected") {
-  embedding_path <- "/matrix"   # no low-dimensional embedding; advertise raw integrated matrix in JSON
-  NULL   # no integration; matrix is written as-is below
-} else if (args$method == "harmony") {
-  # Counts stay on disk: NormalizeData is lazy and FindVariableFeatures (vst) streams over them. Only the log-normalized
-  # variable genes are then held in RAM (genes x cells, about 4 GB for 2,000 genes x 1 million cells), so that the PCA
-  # does not re-read the disk at each iteration (BPCells advice). ScaleData only the genes RunPCA uses (scaling all
-  # genes would be a dense genes x cells matrix); ScaleData and RunPCA (BPCells svds) work on that matrix lazily.
+# Counts stay on disk: NormalizeData is lazy and FindVariableFeatures (vst) streams over them. Only the log-normalized
+# variable genes are then held in RAM (genes x cells, about 4 GB for 2,000 genes x 1 million cells), so that the PCA
+# does not re-read the disk at each iteration (BPCells advice). ScaleData only the genes RunPCA uses (scaling all
+# genes would be a dense genes x cells matrix); ScaleData and RunPCA (BPCells svds) work on that matrix lazily.
+# Returns the Seurat object of the variable genes with its PCA (harmony, scvi); the gene names are in VariableFeatures.
+hvg_pca_on_disk <- function() {
   full <- build_seurat(counts_bp, batch_labels)
   full <- capture_warnings(NormalizeData(full, normalization.method = "LogNormalize", scale.factor = 1e4, verbose = FALSE))
   full <- capture_warnings(FindVariableFeatures(full, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
   hvg  <- VariableFeatures(full)
   hvg_data <- BPCells::write_matrix_memory(LayerData(full, layer = "data")[hvg, ], compress = FALSE)
   rm(full); invisible(gc(verbose = FALSE))
-  seurat <- build_seurat(hvg_data, batch_labels)
-  LayerData(seurat, layer = "data") <- hvg_data
-  VariableFeatures(seurat) <- hvg
-  seurat <- capture_warnings(ScaleData(seurat, features = hvg, verbose = FALSE))
-  n_pcs_used <- capped_npcs(seurat)
-  seurat <- capture_warnings(RunPCA(seurat, features = VariableFeatures(seurat), npcs = n_pcs_used, verbose = FALSE))
+  obj <- build_seurat(hvg_data, batch_labels)
+  LayerData(obj, layer = "data") <- hvg_data
+  VariableFeatures(obj) <- hvg
+  obj <- capture_warnings(ScaleData(obj, features = hvg, verbose = FALSE))
+  n_pcs_used <<- capped_npcs(obj)
+  capture_warnings(RunPCA(obj, features = VariableFeatures(obj), npcs = n_pcs_used, verbose = FALSE))
+}
+
+# Cores this job may use (cgroup / SLURM aware), at most 16.
+job_cores <- function() {
+  n <- suppressWarnings(as.integer(Sys.getenv("OMP_NUM_THREADS", "")))
+  if (is.na(n) || n < 1L) n <- tryCatch(as.integer(parallelly::availableCores()), error = function(e) parallel::detectCores())
+  max(1L, min(16L, n))
+}
+
+# scVI: raw counts of the variable genes go to an AnnData file, integration_scvi.v8.py trains the model in its own
+# Python environment and writes the latent space (n_cells x SCVI_N_LATENT) to scvi_latent.h5. Returns that matrix, rows
+# in counts_bp's cell order, and the script's output.json.
+run_scvi <- function(hvg) {
+  scvi_dir <- file.path(bp_root, "scvi")
+  dir.create(scvi_dir, showWarnings = FALSE)
+  input_h5ad <- file.path(scvi_dir, "scvi_input.h5ad")
+  BPCells::write_matrix_anndata_hdf5(counts_bp[hvg, ], input_h5ad)
+  writeLines(batch_labels, file.path(scvi_dir, "scvi_batch.txt"))
+  latent_h5 <- file.path(scvi_dir, "scvi_latent.h5")
+  script <- file.path(script_dir, "integration_scvi.v8.py")
+  if (!file.exists(script)) ErrorJSON(paste0("scVI integration script not found: ", script, "."))
+  status <- system2("python3", c(script, "--input", input_h5ad, "--batch", file.path(scvi_dir, "scvi_batch.txt"),
+                                 "--output", latent_h5, "-o", scvi_dir, "--n_latent", SCVI_N_LATENT,
+                                 "--seed", args$seed, "--threads", job_cores()),
+                    stdout = file.path(scvi_dir, "scvi.out"), stderr = file.path(scvi_dir, "scvi.err"))
+  out_json <- file.path(scvi_dir, OUTPUT_JSON_NAME)
+  res <- if (file.exists(out_json)) tryCatch(jsonlite::fromJSON(out_json, simplifyVector = TRUE), error = function(e) list()) else list()
+  if (!is.null(res$displayed_error)) ErrorJSON(paste0("scVI integration failed: ", res$displayed_error))
+  if (!identical(as.integer(status), 0L) || !file.exists(latent_h5)) {
+    err_tail <- tryCatch(paste(utils::tail(readLines(file.path(scvi_dir, "scvi.err"), warn = FALSE), 5), collapse = " "),
+                         error = function(e) "")
+    ErrorJSON(paste0("scVI integration failed (exit status ", status, "). ", err_tail))
+  }
+  for (w in res$warnings) add_warning(paste0("scVI: ", w))
+  h5 <- H5File$new(latent_h5, mode = "r")
+  latent <- h5[["latent"]][, ]      # hdf5r reverses dims: (n_latent, n_cells) as written by h5py (n_cells, n_latent)
+  h5$close_all()
+  latent <- if (nrow(latent) == n_cells && ncol(latent) != n_cells) latent else t(latent)
+  if (nrow(latent) != n_cells) ErrorJSON(paste0("scVI latent space has ", nrow(latent), " rows for ", n_cells, " cells."))
+  rownames(latent) <- colnames(counts_bp)
+  colnames(latent) <- paste0("scVI_", seq_len(ncol(latent)))
+  list(latent = latent, info = res)
+}
+scvi_info <- NULL
+
+invisible(if (args$method == "uncorrected") {
+  embedding_path <- "/matrix"   # no low-dimensional embedding; advertise raw integrated matrix in JSON
+  NULL   # no integration; matrix is written as-is below
+} else if (args$method == "harmony") {
+  seurat <- hvg_pca_on_disk()
   if (!is.null(args$convergence_plot)) {
     grDevices::png(args$convergence_plot, width = 800, height = 800, type = "cairo")
     seurat <- capture_warnings(harmony::RunHarmony(object = seurat, group.by.vars = "orig.ident", plot_convergence = TRUE, early_stop = TRUE, reduction.use = "pca", dims.use = seq_len(n_pcs_used), verbose = FALSE))
@@ -612,23 +677,55 @@ invisible(if (args$method == "uncorrected") {
 } else if (args$method %in% c("cca", "rpca")) {
   if (utils::packageVersion("Seurat") < "5.0.0")
     ErrorJSON(paste0("--method ", args$method, " requires Seurat >= 5.0.0 (found ", seurat_version, ")."))
-  seurat <- build_seurat(counts_gxc, batch_labels)
+  integ_method <- if (args$method == "cca") Seurat::CCAIntegration else Seurat::RPCAIntegration
+  new_red <- paste0("integrated.", args$method)
+  seurat <- build_seurat(if (use_sketch) counts_bp else counts_gxc, batch_labels)
   seurat[["RNA"]] <- split(seurat[["RNA"]], f = seurat$orig.ident)
   seurat <- capture_warnings(NormalizeData(seurat, normalization.method = "LogNormalize", scale.factor = 1e4, verbose = FALSE))
   seurat <- capture_warnings(FindVariableFeatures(seurat, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
+  if (use_sketch) {
+    # Sketch: SKETCH_CELLS_PER_BATCH cells per batch (layer) by leverage score, integrated, then every cell projected.
+    seurat <- capture_warnings(SketchData(seurat, ncells = SKETCH_CELLS_PER_BATCH, method = "LeverageScore",
+                                          sketched.assay = "sketch", seed = args$seed, verbose = FALSE))
+    DefaultAssay(seurat) <- "sketch"
+    seurat <- capture_warnings(FindVariableFeatures(seurat, selection.method = "vst", nfeatures = args$n_top_genes, verbose = FALSE))
+  }
   seurat <- capture_warnings(ScaleData(seurat, verbose = FALSE))
   n_pcs_used <- capped_npcs(seurat)
   seurat <- capture_warnings(RunPCA(seurat, npcs = n_pcs_used, verbose = FALSE))
-  integ_method <- if (args$method == "cca") Seurat::CCAIntegration else Seurat::RPCAIntegration
-  new_red <- paste0("integrated.", args$method)
   # 1:30 is the CCA/RPCA default (they compute their own CCs / per-batch PCs); dims must stay below the smallest batch size
-  integ_dims <- seq_len(max(1L, min(30L, min(table(seurat$orig.ident)) - 1L)))
+  integ_cells <- if (use_sketch) colnames(seurat[["sketch"]]) else colnames(seurat)
+  integ_dims <- seq_len(max(1L, min(30L, min(table(seurat$orig.ident[integ_cells])) - 1L)))
   seurat <- tryCatch(capture_warnings(Seurat::IntegrateLayers(object = seurat, method = integ_method, orig.reduction = "pca", new.reduction = new_red, dims = integ_dims, verbose = FALSE)),
                      error = function(e) ErrorJSON(paste0(toupper(args$method), " integration failed: ", conditionMessage(e))))
-  seurat[["RNA"]] <- JoinLayers(seurat[["RNA"]])
-  pca_emb        <- Seurat::Embeddings(seurat, reduction = "pca")
-  embedding      <- Seurat::Embeddings(seurat, reduction = new_red)
+  if (use_sketch) {
+    n_sketch <- ncol(seurat[["sketch"]])
+    seurat <- tryCatch(capture_warnings(Seurat::ProjectIntegration(seurat, sketched.assay = "sketch", assay = "RNA",
+                                                                    reduction = new_red, seed = args$seed, verbose = FALSE)),
+                       error = function(e) ErrorJSON(paste0(toupper(args$method), " integration failed while projecting the cells onto the sketch: ", conditionMessage(e))))
+    embedding <- Seurat::Embeddings(seurat, reduction = paste0(new_red, ".full"))
+    # Seurat's notes on the projected reduction (no assay attached, default column names): harmless, not for users
+    warn_env$w <- warn_env$w[!grepl(paste0("^Adding a dimensional reduction \\(", new_red, "\\) without the associated assay|",
+                                           "^No columnames present in cell embeddings"), warn_env$w)]
+    add_warning(paste0(toupper(args$method), " ran on a sketch of ", format(n_sketch, big.mark = ","), " of the ",
+                       format(n_cells, big.mark = ","), " cells (", format(SKETCH_CELLS_PER_BATCH, big.mark = ","),
+                       " per batch, chosen by leverage score); the other cells were projected onto it (Seurat ProjectIntegration). ",
+                       "Exact ", toupper(args$method), " runs up to ", format(ANCHOR_EXACT_MAX_CELLS, big.mark = ","), " cells."))
+  } else {
+    seurat[["RNA"]] <- JoinLayers(seurat[["RNA"]])
+    pca_emb   <- Seurat::Embeddings(seurat, reduction = "pca")
+    embedding <- Seurat::Embeddings(seurat, reduction = new_red)
+  }
   embedding_path <- paste0("/col_attrs/_", new_red)
+} else if (args$method == "scvi") {
+  seurat <- hvg_pca_on_disk()
+  pca_emb <- Seurat::Embeddings(seurat, reduction = "pca")
+  hvg <- VariableFeatures(seurat)
+  rm(seurat); invisible(gc(verbose = FALSE))
+  sc <- run_scvi(hvg)
+  embedding      <- sc$latent
+  scvi_info      <- sc$info
+  embedding_path <- "/col_attrs/_scvi"
 })
 
 ## ── Reorder embeddings to canonical cell order ───────────────────────────────
@@ -760,10 +857,12 @@ result <- list(
   integration_method = args$method
 )
 if (!is.null(embedding_path)) result$output_embedding <- embedding_path
-if (args$method %in% c("harmony", "cca", "rpca")) {
+if (args$method %in% c("harmony", "cca", "rpca", "scvi")) {
   result$n_pcs       <- as.integer(n_pcs_used)
   result$n_top_genes <- as.integer(args$n_top_genes)
 }
+if (use_sketch) result$sketch_cells_per_batch <- SKETCH_CELLS_PER_BATCH
+if (!is.null(scvi_info)) result$scvi <- scvi_info[setdiff(names(scvi_info), c("warnings", "displayed_error"))]
 if (length(warn_env$w) > 0) result$warnings <- as.list(warn_env$w)
 
 json_str <- toJSON(result, auto_unbox = TRUE, null = "null", na = "null", pretty = FALSE, digits = 7)

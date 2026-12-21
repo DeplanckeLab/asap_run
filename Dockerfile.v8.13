@@ -69,6 +69,21 @@ RUN Rscript -e 'u <- "https://bioconductor.org/packages/3.22/bioc/src/contrib"; 
     if (!requireNamespace("glmGamPoi", quietly = TRUE)) install.packages(file.path(u, "Archive", "glmGamPoi", v), repos = NULL, type = "source"); \
     stopifnot(as.character(packageVersion("glmGamPoi")) == "1.22.0")'
 
+# scVI (scvi-tools 1.5.3 on CPU PyTorch 2.15.0) runs integration --method scvi (python/integration_scvi.v8.py, called by
+# integration.v8.R). It has its own virtual environment, so the pins above stay as they are: scvi-tools needs newer numpy,
+# anndata, scanpy and h5py. integration_scvi.v8.py re-executes itself with /opt/scvi_env/bin/python. torch comes from the
+# PyTorch CPU wheel index (no CUDA libraries), every other package at the version of docker/scvi_env.lock.txt (pip freeze
+# of the environment; no JAX). The environment adds about 1.8 GB (image 6.50 -> 8.34 GB). Installed after the R packages, so that
+# changing it does not rebuild them.
+COPY docker/scvi_env.lock.txt /tmp/scvi_env.lock.txt
+RUN python -m venv /opt/scvi_env && \
+    /opt/scvi_env/bin/python -m pip install --no-cache-dir --upgrade pip==26.0.1 && \
+    /opt/scvi_env/bin/python -m pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu && \
+    /opt/scvi_env/bin/python -m pip install --no-cache-dir --no-deps -r /tmp/scvi_env.lock.txt && \
+    /opt/scvi_env/bin/python -m pip check && \
+    /opt/scvi_env/bin/python -c "import scvi, torch; assert scvi.__version__ == '1.5.3' and not torch.cuda.is_available()" && \
+    rm /tmp/scvi_env.lock.txt
+
 # Copy data to image
 COPY R/*.R /srv
 COPY python/*.py /srv
