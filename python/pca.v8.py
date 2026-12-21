@@ -28,6 +28,12 @@ LARGE_DATA_CELLS       = 100_000  # from this many cells, PCA without --chunked 
 READ_BLOCK_CELLS       = 1024     # cells per streamed block (whole chunks along the cell axis)
 READ_THREADS           = max(1, min(16, int(_os.environ["OMP_NUM_THREADS"])))  # blocks read and inflated in parallel
 READ_QUEUE_BYTES       = 2 * 1024**3  # float64 blocks waiting in the reader queue at most
+# Small chunks (scaled layers: 64 x 64 float64, ~800 bytes stored) cost more in Python and under h5py's lock than in
+# zlib, so threads only contend: at 100,000 cells a 1024-cell block of 2,000 genes took 0.25 s in 1 thread, 0.17 s per
+# block in 2 threads, 1.0 s in 16 (PCA at 1M cells: 43 min on 16 threads, 10 min on 2). Big chunks decompress outside
+# the GIL, so they keep READ_THREADS.
+SMALL_CHUNK_BYTES      = 256 * 1024
+SMALL_CHUNK_THREADS    = 2
 ANNDATA_CHUNK_SIZE     = 6000     # anndata's chunked_X default, used by sc.pp.pca(chunked=True, chunk_size=None)
 EIGH_MAX_GENES         = 8192     # covariance eigenvectors by LAPACK up to this many genes, by ARPACK (Lanczos) above
 
@@ -133,11 +139,14 @@ def _for_cell_blocks(ds: h5py.Dataset, cells_first: bool, n_cells: int, rows: np
     decode = _chunk_decoder(ds)
     cc = (ds.chunks[0] if cells_first else ds.chunks[1]) if ds.chunks else READ_BLOCK_CELLS
     step = cc * max(1, READ_BLOCK_CELLS // cc)
+    threads = READ_THREADS
+    if decode is not None and int(np.prod(decode.chunks)) * decode.dtype.itemsize < SMALL_CHUNK_BYTES:
+        threads = min(READ_THREADS, SMALL_CHUNK_THREADS)
     def task(c0):
         c1 = min(c0 + step, n_cells)
         return c0, c1, fn(c0, c1, _read_cells(ds, decode, cells_first, c0, c1, rows))
     starts = iter(range(0, n_cells, step))
-    with ThreadPoolExecutor(READ_THREADS) as ex:
+    with ThreadPoolExecutor(threads) as ex:
         pending = deque(ex.submit(task, c0) for _, c0 in zip(range(window or 2 * READ_THREADS), starts))
         while pending:
             combine(*pending.popleft().result())
