@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from typing import Any
 
 import h5py
@@ -20,6 +21,27 @@ import numpy as np
 
 ATTR_NAME = "anndata_mapping"
 ATTR_PATH = f"/attrs/{ATTR_NAME}"
+LOOM_LOCK_MAX_WAIT = 14400  # s: as the pipeline scripts, wait up to 4 h for a job writing the project Loom
+
+
+def open_loom_read(loom_file: str, max_wait: int = LOOM_LOCK_MAX_WAIT) -> h5py.File:
+    """Open a Loom for reading; while a job writes it (HDF5 exclusive lock, errno 11), retry every second, up to
+    max_wait seconds. Each read keeps HDF5's shared lock, so no job writes the file while it is open: unlike the
+    pipeline steps, the export reopens the Loom several times and reads groups that writers change."""
+    waited = 0
+    while True:
+        try:
+            return h5py.File(loom_file, "r")
+        except OSError as e:
+            text = str(e).lower()
+            if not ("errno = 11" in text or "temporarily unavailable" in text) or waited >= max_wait:
+                if waited:
+                    raise OSError(f"Could not open {loom_file!r} after {waited}s (locked by another job): {e}") from e
+                raise
+            if waited % 60 == 0:
+                print(f"Waiting for the lock of {loom_file} (a job writes it)...", flush=True)
+            time.sleep(1)
+            waited += 1
 
 
 def _decode_scalar(raw: Any) -> Any:
@@ -57,7 +79,7 @@ def _decode_attr_values(raw):
 
 def load_anndata_mapping(loom_file: str) -> dict[str, Any]:
     """Load /attrs/anndata_mapping JSON from a Loom file. Raises if missing/invalid."""
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         raw = None
         if "attrs" in hf and ATTR_NAME in hf["attrs"]:
             raw = hf["attrs"][ATTR_NAME][()]
@@ -357,7 +379,7 @@ def copy_loom_attrs_to_uns(loom_file: str, adata, mapping: dict[str, Any] | None
     """
     group_keys = set(mapping_uns_groups(mapping))
     n = 0
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         if "attrs" not in hf:
             return 0
         for key in hf["attrs"].keys():
@@ -418,7 +440,7 @@ def copy_loom_attr_groups_to_h5ad_uns(
     dst = h5ad if isinstance(h5ad, h5py.File) else h5py.File(h5ad, "a")
     n = 0
     try:
-        with h5py.File(loom_file, "r") as src:
+        with open_loom_read(loom_file) as src:
             if "uns" not in dst:
                 uns = dst.create_group("uns")
                 uns.attrs["encoding-type"] = "dict"
@@ -518,7 +540,7 @@ def apply_mapping_matrices_to_adata(adata, loom_file: str, mapping: dict[str, An
     raw_x_path = str(raw_x_path) if raw_x_path else None
     layers_map = mapping.get("layers") if isinstance(mapping.get("layers"), dict) else {}
 
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         n_genes, n_cells = matrix_shape(hf, x_path)
         if adata.n_obs != n_cells or adata.n_vars != n_genes:
             # read_loom used /matrix shape; remap if x_path differs but dims match loom.
@@ -580,7 +602,7 @@ def apply_mapping_matrices_to_adata(adata, loom_file: str, mapping: dict[str, An
 
 def apply_mapping_embeddings_to_adata(adata, loom_file: str, mapping: dict[str, Any]) -> None:
     """Set obsm/varm from mapping paths (overrides naive read_loom placement)."""
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         n_genes = int(adata.n_vars)
         n_cells = int(adata.n_obs)
         _obs, _var, obsm, varm = build_obs_var_obsm_varm(hf, mapping, n_genes, n_cells)
@@ -636,7 +658,7 @@ def reindex_from_mapping(adata, loom_file: str, mapping: dict[str, Any]) -> None
     obs_path = mapping.get("obs_path") or "/col_attrs"
     var_path = mapping.get("var_path") or "/row_attrs"
 
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         obs_ds = resolve_dataset(hf, f"{obs_path}/{obs_index_key}")
         var_ds = resolve_dataset(hf, f"{var_path}/{var_index_key}")
         obs_index = _as_1d_strings(_decode_attr_values(obs_ds[()]))

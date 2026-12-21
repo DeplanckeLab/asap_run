@@ -124,9 +124,10 @@ def _decode_loom_attr_scalar(raw):
 def copy_loom_attrs_to_uns(loom_file: str, adata) -> int:
     """Copy loom /attrs/* into adata.uns (scFAIR uns metadata)."""
     import h5py
+    from anndata_mapping_loom_export import open_loom_read
 
     n = 0
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         if "attrs" not in hf:
             return 0
         for key in hf["attrs"].keys():
@@ -588,6 +589,7 @@ def convert_chunked(
         build_obs_var_obsm_varm,
         load_anndata_mapping,
         matrix_shape,
+        open_loom_read,
         read_matrix_csr_cells_by_genes,
         resolve_dataset,
     )
@@ -604,7 +606,7 @@ def convert_chunked(
         raise ValueError("chunk_cells must be positive")
 
     reduction = None
-    with h5py.File(loom_file, "r") as hf:
+    with open_loom_read(loom_file) as hf:
         n_genes, n_cells = matrix_shape(hf, x_path)
         if scfair_genes:
             # The -1/-2 renaming warning of the plain export does not apply: the reduced index is unique.
@@ -652,7 +654,7 @@ def convert_chunked(
             x_scratch = _init_csr_scratch(scratch, "X", n_cells)
             extra_scratches: dict[str, object] = {}
 
-            with h5py.File(loom_file, "r") as hf:
+            with open_loom_read(loom_file) as hf:
                 x_ds = resolve_dataset(hf, x_path)
                 extra_dss = {
                     name: resolve_dataset(hf, path) for name, path in extra_paths
