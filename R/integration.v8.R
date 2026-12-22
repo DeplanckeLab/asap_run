@@ -108,8 +108,8 @@ VALID_METHODS    <- c("harmony", "cca", "rpca", "uncorrected", "scvi")
 # harmony, uncorrected and scvi keep the merged counts on disk (BPCells); exact cca and rpca need them in RAM.
 ON_DISK_METHODS  <- c("harmony", "uncorrected", "scvi")
 # cca / rpca above this many cells: sketch-based (counts on disk), SKETCH_CELLS_PER_BATCH cells per batch. At 50,000
-# cells (2 batches, 16 CPUs) exact CCA took 57 min / 12.7 GB and exact RPCA 12.5 min / 11.3 GB; the sketch 9 min /
-# 2.9 GB and 8 min / 3.1 GB, with the same cell-type separation and as good or better batch mixing.
+# cells (2 batches, 16 CPUs) exact CCA took 57 min / 13.3 GB and exact RPCA 12.5 min / 11.8 GB; the sketch 9 min /
+# 3.0 GB and 8 min / 3.3 GB, with the same cell-type separation and as good or better batch mixing.
 ANCHOR_EXACT_MAX_CELLS <- local({ v <- suppressWarnings(as.integer(Sys.getenv("ASAP_ANCHOR_EXACT_MAX_CELLS", "")))
   if (is.na(v) || v < 1L) 50000L else v })   # env override for tests and benchmarks
 SKETCH_CELLS_PER_BATCH <- 5000L
