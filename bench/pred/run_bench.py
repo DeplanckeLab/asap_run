@@ -42,7 +42,11 @@ IMAGE_NOTES = {"asap_run:bench-v8.11": "asap_run:bench-v8.11 (Dockerfile.v8.11 a
                "asap_run:bench-v8.12": "asap_run:bench-v8.12 (Dockerfile.v8.12 at asap_run 1ebec5f, built locally; "
                                        "scripts as in the deployed fabdavid/asap_run:v8.12)",
                "asap_run:bench-v8.13": "asap_run:bench-v8.13 (Dockerfile.v8.13 at asap_run a916393, built locally from its "
-                                       "pre-rebase twin 5e475e0, same pca.v8.py: reads small chunks on 2 threads)"}
+                                       "pre-rebase twin 5e475e0, same pca.v8.py: reads small chunks on 2 threads)",
+               "asap_run:bench-v8.13b": "asap_run:bench-v8.13b (Dockerfile.v8.13 at asap_run 2279859, built locally: "
+                                        "Wilcoxon Find markers, sketched CCA / RPCA above 50,000 cells, scVI)",
+               "asap_run:bench-v8.13c": "asap_run:bench-v8.13c (Dockerfile.v8.13 at asap_run 524fd5d, built locally: "
+                                        "adds jackstraw.v8.py)"}
 CPUS = 16
 GENES = 30000
 TIMEOUT_S = 6 * 3600
@@ -133,6 +137,12 @@ def specs():
                lambda c: f"-f {c['loom']} --input_meta {SCALED['seurat']} --method RunPCA --features {HVG} "
                f"--output_meta /col_attrs/_pca_b_seurat_50D -o {c['dir']} --n_pcs 50 --weight_by_var TRUE --seed_use 42",
                shared=True))
+    # --- JackStraw (new step after PCA, from January 2027) on the Seurat scaled layer, 50 PCs: the form's default is the
+    # PCA's number of PCs (50 by default). At 1M cells: 55 s for 50 PCs, 84 s for 200 (bench/jackstraw).
+    S.append(m("jackstraw", "jackstraw", "python3 -u jackstraw.v8.py",
+               lambda c: f"-loom {c['loom']} --input_meta {SCALED['seurat']} --features {HVG} "
+               f"--output_meta /row_attrs/_jackstraw_b_jackstraw --n_pcs 50 --num_replicate 100 --seed 42 -o {c['dir']}",
+               shared=True, note="50 PCs, 100 replicates, 2,000 HVG"))
     # --- clustering (col_attrs) on the fixture PCA
     for name, meth in [("seurat_louvain", "louvain"), ("seurat_louvain_mlr", "louvain_mlr"), ("seurat_slm", "slm"),
                        ("seurat_leiden", "leiden")]:
@@ -274,6 +284,19 @@ def srv_mounts():
     for f in files:
         out += ["-v", f"{f}:/srv/{f.name}:ro"]
     return out
+
+
+def ensure_scaled(ctx, image, mount_srv):
+    """JackStraw reads the scaled layer of a scaling run, as the PCA runs do. When the working copy of this size has
+    none (scaling recorded in an earlier pass), make it first with the scaling run's command, not timed."""
+    loom = Path(ctx["loom"])
+    with h5py.File(loom, "r", locking=False) as f:
+        if SCALED["seurat"].lstrip("/") in f:
+            return
+    spec = next(s for s in specs() if s["step"] == "scaling" and s["method"] == "seurat")
+    rec = run_one(spec, RunContext(n=ctx["n"], fixture=ctx["fixture"], dir=ctx["dir"] / "prep_scaling"), image, mount_srv)
+    if rec["status"] != "ok":
+        raise RuntimeError(f"could not make {SCALED['seurat']} for JackStraw at {ctx['n']} cells: {rec['note'][:200]}")
 
 
 def run_one(spec, ctx, image, mount_srv=False):
@@ -463,6 +486,8 @@ def main():
                 if free_gb < MIN_FREE_GB:
                     print(f"stopping: {free_gb:.0f} GB free on {BENCH} (< {MIN_FREE_GB})", flush=True)
                     sys.exit(1)
+                if spec["step"] == "jackstraw":
+                    ensure_scaled(ctx, a.image, a.mount_srv)
                 rec = run_one(spec, ctx, a.image, a.mount_srv)
                 rec["image"] = a.image
                 (d / "bench.json").write_text(json.dumps(rec, indent=1))

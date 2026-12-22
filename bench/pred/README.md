@@ -22,13 +22,14 @@ models, so methods have a prediction before real runs exist.
   colour-blind safe) and `bench_scalability_table.tsv` (per method: prod row, largest size measured, time and RAM
   there, verdict). `Rscript -e 'rmarkdown::render("bench_scalability.Rmd")'` in this folder.
 
-Image: `launch.sh` builds `asap_run:bench-v8.13` (local tag only) from `git archive a916393` (the commit of v8.13) in
-`$ASAP_BENCH_DIR/src_a916393`, not from the working tree, and stops if the image's scripts differ from it. The
-records of December 2026 come from three images: bench-v8.11 (fa9ee04) for most methods up to 500,000 cells,
-bench-v8.12 (1ebec5f: filter.v8.py copies on 16 threads) for the filters and 800,000-1,000,000 cells, bench-v8.13
-(a916393, measured as 5e475e0 before a rebase, same pca.v8.py: reads small chunks on 2 threads) for PCA
-[Scanpy]; otherwise these scripts differ only in the Loom locking. When a script changes, build the new commit and
-pass its methods in `BENCH_RERUN` (`BENCH_SIZES` picks the sizes and their order).
+Image: `launch.sh` builds `$BENCH_IMAGE` (local tag only, default `asap_run:bench-v8.13b`) from `git archive
+$BENCH_COMMIT` in `$ASAP_BENCH_DIR/src_<commit>`, not from the working tree, and stops if the image's scripts differ
+from it. The records of December 2026 come from five images: bench-v8.11 (fa9ee04) for most methods up to 500,000
+cells, bench-v8.12 (1ebec5f: filter.v8.py copies on 16 threads) for the filters and 800,000-1,000,000 cells,
+bench-v8.13 (a916393, measured as 5e475e0 before a rebase, same pca.v8.py: reads small chunks on 2 threads) for PCA
+[Scanpy], bench-v8.13b (2279859) for integration CCA / RPCA / scVI, Find markers and the de.v8.py tests, and
+bench-v8.13c (524fd5d) for JackStraw; otherwise these scripts differ only in the Loom locking. When a script
+changes, build the new commit and pass its methods in `BENCH_RERUN` (`BENCH_SIZES` picks the sizes and their order).
 How asap_web finds the points of a method (lib/pred_benchmarks.rb): by step and method name or `aliases` (e.g.
 `seurat_log`, the LogNormalize [Seurat] row of dev and production), or by `match`, conditions on the method's command
 (`program`, `filter_mode` / `mode` = the -T option), for methods whose name the harness cannot know (cell filtering is
@@ -38,6 +39,9 @@ DESeq2, which asap_web closes from 100,000 cells (not flagged large_dataset_ok),
 cells. Integration makes a new project and has no size gate in asap_web; from v8.13 `integration.v8.R` runs CCA and
 RPCA exactly up to 50,000 cells and on a sketch above (5,000 cells per batch, the other cells projected), so their
 points from 100,000 cells are sketch runs (until v8.13 the script refused them above 200,000 cells). Gene enrichment (needs the ASAP Postgres gene sets) and metadata import are not benchmarked.
+JackStraw (step from January 2027) runs on the Seurat scaled layer with 50 PCs, the form's default (the PCA's number of
+PCs); when the working copy has no scaled layer (scaling recorded in an earlier pass), the harness makes it first with
+the scaling command, not timed.
 The DE methods (Wilcoxon, the t-tests, Find markers) cache the input layer, chunked by gene, next to the Loom; each
 run starts without that cache (moved into its run folder), so its point includes building it, as a first run does
 (until 21 Dec 2026 only the approximate t-test did: the t-test points then reused the copy Wilcoxon had built, 3.6 GB

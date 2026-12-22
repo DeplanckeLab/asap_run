@@ -10,7 +10,8 @@ BENCH=${ASAP_BENCH_DIR:-/data/gardeux/asap_bench}
 # for the filters and 800k-1M, bench-v8.13 (a916393, PCA reads small chunks on 2 threads) for PCA [Scanpy],
 # bench-v8.13b (2279859: integration with scVI and CCA / RPCA on a sketch above 50,000 cells, Find markers on de.v8.py
 # Wilcoxon) for integration CCA / RPCA / scVI, Find markers and the de.v8.py tests (now measured from a cold
-# gene-chunked copy). Their scripts differ otherwise only in the Loom locking.
+# gene-chunked copy), bench-v8.13c (524fd5d, + jackstraw.v8.py) for JackStraw. Their scripts differ otherwise only in
+# the Loom locking.
 IMAGE=${BENCH_IMAGE:-asap_run:bench-v8.13b}
 COMMIT=${BENCH_COMMIT:-2279859}
 DOCKERFILE=${BENCH_DOCKERFILE:-Dockerfile.v8.13}

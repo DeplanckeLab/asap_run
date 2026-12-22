@@ -21,6 +21,11 @@ Benchmark: synthetic counts, 30,000 genes, 16 CPUs, one run per method and size,
 (`run_bench.py`, this folder). Prod method rows: the public std_methods page of 21 Dec 2026. "From Jan": rows that
 the January 2027 run of `rake asap:large_dataset_ok_v8_flags` flags (until then the flag sat on an obsolete twin).
 A method "runs at 1M cells" when it finished at 1,000,000 cells under ASAP's limits (100 GB of RAM, 2 days).
+Integration (Harmony, CCA, RPCA, scVI, Uncorrected) makes a new project from several single-cell projects: it is
+the Parsing method 351, the method is a choice of the integration form, and asap_web's 100,000-cell size gate does not
+apply to it. From v8.13, CCA and RPCA run exactly up to 50,000 cells and on a sketch of 5,000 cells per batch above,
+and scVI is offered. JackStraw, a new step after PCA from January 2027, is measured with 50 PCs and 100 replicates on
+2,000 genes. Gene filtering (`filter.v8.py FilterRows`) is offered to bulk projects only.
 
 ```{r data}
 b <- fromJSON(params$bench)
@@ -51,6 +56,7 @@ scaling/scanpy|360|Scanpy|Scanpy|Scaling|Scanpy|yes|yes
 scaling/seurat|347|Seurat|Seurat|Scaling|Seurat|yes|yes
 pca_sc/pca|384|PCA [Scanpy]|Scanpy|PCA|Scanpy (v8.13)|yes|yes
 pca_sc/seurat|352|RunPCA [Seurat]|Seurat|PCA|RunPCA|yes|yes
+jackstraw/jackstraw|NA|JackStraw (new step)|ASAP or other|PCA|JackStraw, 50 PCs|from Jan|yes (from Jan)
 clustering/scanpy_leiden|374|Leiden [Scanpy]|Scanpy|Clustering|Leiden|yes|yes
 clustering/scanpy_louvain|375|Louvain [Scanpy]|Scanpy|Clustering|Louvain|yes|yes
 clustering/seurat_leiden|373|Leiden [Seurat]|Seurat|Clustering|Leiden|yes|yes
@@ -64,27 +70,28 @@ umap/seurat|349|UMAP [Seurat]|Seurat|UMAP|Seurat|yes|yes
 de/t_test|327|t-test [Scanpy]|Scanpy|Differential expression|t-test|yes|yes
 de/t_test_overestim_var|355|t-test (w/ overestimated variance) [Scanpy]|Scanpy|Differential expression|t-test, overest. var.|yes|yes
 de/wilcoxon|354|Wilcoxon [Scanpy]|Scanpy|Differential expression|Wilcoxon|yes|yes
-de/t_test_approx|386|Approximate t-test (Welch)|ASAP or other|Differential expression|Approx. Welch t-test|yes|yes
+de/t_test_approx|386|Approximate t-test (Welch)|ASAP or other|Differential expression|Approx. t-test (obsolete)|yes|obsolete from Jan
 de/deseq2|304|DESeq2|ASAP or other|Differential expression|DESeq2 (bulk only)|bulk only|no (closed)
-markers/asap_markers|341|ASAP markers|ASAP or other|Other steps|Find markers|yes|yes (step)
+markers/asap_markers|341|ASAP markers|ASAP or other|Other steps|Find markers (Wilcoxon)|yes|yes (step)
 module_score/seurat|338|ModuleScore [Seurat]|Seurat|Other steps|ModuleScore|yes|yes (step)
 heatmap/heatmap|294|Heatmap|ASAP or other|Other steps|Heatmap|yes|yes (step)
 export_h5ad/loom_to_h5ad|385|Loom to H5AD|ASAP or other|Other steps|Export H5AD|yes|not gated
 doublet_calling/scrublet|380|Scrublet|ASAP or other|Doublet calling|Scrublet|yes|yes
 doublet_calling/doublet_finder|379|DoubletFinder|ASAP or other|Doublet calling|DoubletFinder|yes|yes
-integration/harmony|NA|Harmony|Seurat|Not offered on prod|Harmony|not on prod|
-integration/uncorrected|NA|Uncorrected|Seurat|Not offered on prod|Uncorrected|not on prod|
-integration/cca|NA|CCA|Seurat|Not offered on prod|CCA|not on prod|
-integration/rpca|NA|RPCA|Seurat|Not offered on prod|RPCA|not on prod|
-gene_filtering/filter_rows_basic|NA|FilterRows (filter.v8.py)|ASAP or other|Not offered on prod|Gene filtering|not on prod|
-gene_filtering/filter_rows_cpm|NA|FilterRows CPM (filter.v8.py)|ASAP or other|Not offered on prod|Gene filtering, CPM|not on prod|
+integration/harmony|351|Integration: Harmony|Seurat|Integration (new project)|Harmony|yes|no gate
+integration/uncorrected|351|Integration: Uncorrected|Seurat|Integration (new project)|Uncorrected|yes|no gate
+integration/cca|351|Integration: CCA|Seurat|Integration (new project)|CCA|yes|no gate
+integration/rpca|351|Integration: RPCA|Seurat|Integration (new project)|RPCA|yes|no gate
+integration/scvi|351|Integration: scVI|ASAP or other|Integration (new project)|scVI|from Jan|no gate
+gene_filtering/filter_rows_basic|NA|FilterRows (filter.v8.py)|ASAP or other|Other steps|Gene filter (bulk)|bulk only|
+gene_filtering/filter_rows_cpm|NA|FilterRows CPM (filter.v8.py)|ASAP or other|Other steps|Gene filter, CPM (bulk)|bulk only|
 ", sep = "|", colClasses = list(character = c("prod_id", "flag")))
 stopifnot(setequal(map$key, unique(pts$key)))
 pts <- merge(pts, map, by = "key")
-pts[, `:=`(minutes = t / 60, ram_gb = m_kb / 1024^2)]
+pts[, `:=`(minutes = t / 60, ram_gb = m_kb / 1e6)]  # GB = 10^9 bytes, as on asap_web's scalability page
 
 facet_levels <- c("Normalization", "HVG", "Scaling", "PCA", "Clustering", "t-SNE", "UMAP",
-                  "Differential expression", "Doublet calling", "Other steps", "Not offered on prod")
+                  "Differential expression", "Doublet calling", "Integration (new project)", "Other steps")
 pts[, facet := factor(facet, facet_levels)]
 toolkits <- c("Scanpy", "Seurat", "ASAP or other")
 pts[, toolkit := factor(toolkit, toolkits)]
@@ -104,8 +111,13 @@ summ <- pts[, {
        stop_kind = if (nrow(bad)) bad$status[1] else NA_character_,
        stop_note = if (nrow(bad)) substr(bad$note[1], 1, 140) else NA_character_)
 }, by = key]
-summ[, verdict := fifelse(largest_ok == max(sizes) & ram_gb_at_largest < 100, "runs at 1M cells",
-                  fifelse(stop_kind %chin% "failed", "conditional", "closed from 100k cells"))]
+k_cells <- function(n) fifelse(n >= 1e6, paste0(n / 1e6, "M"), paste0(n / 1e3, "k"))
+# refused: not run by the harness above the limit asap_web sets (100k gate)
+summ[, verdict := fcase(
+  largest_ok == max(sizes) & ram_gb_at_largest < 100, "runs at 1M cells",
+  stop_kind %chin% "refused" & first_stop == 1e5, "closed from 100k cells",
+  stop_kind %chin% "refused", paste0("runs up to ", k_cells(largest_ok), " cells (refused above)"),
+  default = "conditional")]
 setorder(summ, step, -largest_ok, minutes_at_largest)
 fwrite(summ, "bench_scalability_table.tsv", sep = "\t")
 knitr::kable(summ[, .(step, prod_id, prod_label, prod_sc, flag, largest_ok, minutes_at_largest, ram_gb_at_largest,
@@ -138,11 +150,12 @@ bench_plot <- function(yvar, ylab, y_breaks, y_labels, hline = NULL, hline_label
   stops <- merge(last_ok, stops, by = "key")
   lab <- merge(last_ok, stops[, .(key, stop_cols)], by = "key", all.x = TRUE)
   lab[, lab_x := fifelse(is.na(stop_cols), nber_cols, stop_cols)]
-  old_d <- if (yvar == "minutes") old[, .(nber_cols, y = t / 60)] else old[, .(nber_cols, y = m_kb / 1024^2)]
+  old_d <- if (yvar == "minutes") old[, .(nber_cols, y = t / 60)] else old[, .(nber_cols, y = m_kb / 1e6)]
   old_d[, facet := factor("PCA", facet_levels)]
 
+  gated <- data.frame(facet = factor(setdiff(facet_levels, "Integration (new project)"), facet_levels))
   p <- ggplot(ok, aes(nber_cols, y, group = key, colour = toolkit, shape = toolkit)) +
-    geom_vline(xintercept = 1e5, linetype = "dotted", colour = "grey55", linewidth = 0.3) +
+    geom_vline(data = gated, aes(xintercept = 1e5), linetype = "dotted", colour = "grey55", linewidth = 0.3) +
     geom_line(data = old_d, aes(nber_cols, y), inherit.aes = FALSE, colour = "grey60", linetype = "dashed",
               linewidth = 0.4) +
     geom_line(linewidth = 0.45) +
